@@ -1,8 +1,10 @@
 #include <iostream>
+#include <fstream>
 #include <napi.h>
 #include <immintrin.h>
 #include <stdint.h>
 #include <atomic>
+#include <vector>
 #include "network.hpp"
 #include "helper.hpp"
 #include "keyUtils.hpp"
@@ -26,9 +28,104 @@ std::atomic_bool stop_thread = false;
 SolutionQueue *solutionQueue = nullptr;
 std::atomic_int64_t threadStartCount = 0;
 std::atomic_bool threadStillRunning = false;
+vector<unsigned char> bpp9000Task;
+const unsigned char *bpp9000Topology = nullptr;
+const unsigned char *bpp9000Data = nullptr;
+
+bool loadBpp9000Task(const string &path, string &error)
+{
+    bpp9000Task.clear();
+    bpp9000Topology = nullptr;
+    bpp9000Data = nullptr;
+
+    const unsigned int N = (unsigned int)BPP9000_NUMBER_OF_INPUT_NEURONS;
+    const unsigned int M = (unsigned int)BPP9000_NUMBER_OF_OUTPUT_NEURONS;
+    const unsigned int P = (unsigned int)BPP9000_POPULATION_THRESHOLD;
+    const unsigned int K = (unsigned int)BPP9000_NUMBER_OF_NEIGHBORS;
+    const unsigned long long T = BPP9000_SEQUENCE_LENGTH;
+    const unsigned long long topoBytes = score_task_file::topologyBytes(N, M, P, K);
+    const unsigned long long dataBytes = score_task_file::dataBytes(N, M, T);
+    const unsigned long long headerBytes = sizeof(score_task_file::TaskFileHeader);
+    const unsigned long long totalBytes = headerBytes + topoBytes + dataBytes;
+
+    ifstream task(path, ios::binary | ios::ate);
+    if (!task || (unsigned long long)task.tellg() != totalBytes)
+    {
+        error = "bpp9000 task is missing or has the wrong size: " + path;
+        return false;
+    }
+
+    bpp9000Task.resize(totalBytes);
+    task.seekg(0);
+    if (!task.read((char *)bpp9000Task.data(), totalBytes))
+    {
+        error = "failed to read bpp9000 task: " + path;
+        bpp9000Task.clear();
+        return false;
+    }
+
+    const score_task_file::TaskFileHeader *header =
+        (const score_task_file::TaskFileHeader *)bpp9000Task.data();
+    if (header->magic != score_task_file::MAGIC || header->version != score_task_file::VERSION ||
+        header->numInputTrits != N || header->numOutputTrits != M || header->population != P ||
+        header->numNeighbors != K || header->numPairs < T)
+    {
+        error = "bpp9000 task header does not match the configured parameters";
+        bpp9000Task.clear();
+        return false;
+    }
+
+    bpp9000Topology = bpp9000Task.data() + headerBytes;
+    bpp9000Data = bpp9000Topology + topoBytes;
+    unsigned char topologyHash[32];
+    unsigned char dataHash[32];
+    KangarooTwelve(bpp9000Topology, (unsigned int)topoBytes, topologyHash, sizeof(topologyHash));
+    KangarooTwelve(bpp9000Data, (unsigned int)dataBytes, dataHash, sizeof(dataHash));
+    if (memcmp(header->topologyHash, BPP9000_TOPOLOGY_HASH, sizeof(topologyHash)) ||
+        memcmp(header->dataHash, BPP9000_DATA_HASH, sizeof(dataHash)) ||
+        memcmp(topologyHash, BPP9000_TOPOLOGY_HASH, sizeof(topologyHash)) ||
+        memcmp(dataHash, BPP9000_DATA_HASH, sizeof(dataHash)))
+    {
+        error = "bpp9000 task hash mismatch";
+        bpp9000Task.clear();
+        bpp9000Topology = nullptr;
+        bpp9000Data = nullptr;
+        return false;
+    }
+
+    typedef score_engine::ScoreBpp9000<score_engine::Bpp9000Params<
+        BPP9000_NUMBER_OF_INPUT_NEURONS,
+        BPP9000_NUMBER_OF_OUTPUT_NEURONS,
+        BPP9000_SEQUENCE_LENGTH,
+        BPP9000_WINDOW_WIDTH,
+        BPP9000_MAX_NUMBER_OF_TICKS,
+        BPP9000_NUMBER_OF_NEIGHBORS,
+        BPP9000_POPULATION_THRESHOLD,
+        BPP9000_NUMBER_OF_MUTATIONS,
+        BPP9000_SOLUTION_THRESHOLD_DEFAULT>> Bpp9000ScoreType;
+    Bpp9000ScoreType *validator = new Bpp9000ScoreType;
+    bool validTopology = validator->loadTaskFromMemory(bpp9000Topology, bpp9000Data);
+    delete validator;
+    if (!validTopology)
+    {
+        error = "bpp9000 task failed topology validation";
+        bpp9000Task.clear();
+        bpp9000Topology = nullptr;
+        bpp9000Data = nullptr;
+        return false;
+    }
+    return true;
+}
+
 void VerifySolutionThread(SolutionQueue *solutionQueue, ScoreFunctionType *score, unsigned long long threadId)
 {
     score->initMemory();
+    if (!score->loadTask(bpp9000Topology, bpp9000Data))
+    {
+        log("error", "bpp9000 task failed topology validation");
+        delete score;
+        return;
+    }
     while (true)
     {
         if (stop_thread)
@@ -48,9 +145,13 @@ void VerifySolutionThread(SolutionQueue *solutionQueue, ScoreFunctionType *score
             hexToByte(solution.nonce, nonce256.m256i_u8, 32);
             hexToByte(solution.miningSeed, seed256.m256i_u8, 32);
             getPublicKeyFromIdentity((const unsigned char *)solution.computorId, (unsigned char *)&computorPublicKey);
-            score->initMiningData(seed256);
-            unsigned int resultScore = (*score)(0, computorPublicKey, seed256, nonce256);
             score_engine::AlgoType selectedAlgo = score_engine::getAlgoType(nonce256.m256i_u8);
+            unsigned int resultScore = score_engine::INVALID_SCORE_VALUE;
+            if (score_engine::isCanonicalBpp9000Nonce(nonce256.m256i_u8))
+            {
+                score->initMiningData(seed256);
+                resultScore = (*score)(0, computorPublicKey, seed256, nonce256);
+            }
             tsfn.BlockingCall([resultScore, md5Hash, selectedAlgo](Napi::Env env, Napi::Function jsCallback)
                               {
                                   HandleScope scope(env);
@@ -222,7 +323,7 @@ public:
 
         for (unsigned long long i = 0; i < numberOfthreads; i++)
         {
-            thread thread_1 = thread(VerifySolutionThread, solutionQueue, new ScoreFunctionType(), i);
+            thread thread_1 = thread(VerifySolutionThread, solutionQueue, new ScoreFunctionType, i);
             threadsPool.push_back(move(thread_1));
         }
         for (auto &thread_1 : threadsPool)
@@ -247,56 +348,6 @@ public:
     unsigned long long numberOfthreads;
 };
 
-class SubmitSolutionWorker : public AsyncWorker
-{
-public:
-    SubmitSolutionWorker(Function &callback, string ip, string nonceHex, string seedHex, string computorId, string secretSeed)
-        : AsyncWorker(callback)
-    {
-        this->nonceHex = nonceHex;
-        this->seedHex = seedHex;
-        this->computorId = computorId;
-        this->ip = ip;
-        this->secretSeed = secretSeed;
-    }
-
-    ~SubmitSolutionWorker() {}
-
-    void Execute() override
-    {
-        unsigned char nonce[32];
-        unsigned char seed[32];
-        __m256i computorPublicKey;
-        hexToByte(nonceHex.c_str(), nonce, 32);
-        hexToByte(seedHex.c_str(), seed, 32);
-        getPublicKeyFromIdentity((const unsigned char *)computorId.c_str(), (unsigned char *)&computorPublicKey);
-        Socket sendSocket;
-        isOk = sendSocket.connect(ip.c_str(), PORT) != -1;
-        if (!isOk)
-        {
-            sendSocket.close();
-            log("error", "Failed to connect to node " + ip);
-            return;
-        }
-        isOk = sendSocket.sendSolution(computorPublicKey, nonce, seed, secretSeed.c_str()) && isOk;
-        sendSocket.close();
-    }
-
-    void OnOK() override
-    {
-        HandleScope scope(Env());
-        Callback().Call({Boolean::New(Env(), isOk)});
-    }
-
-private:
-    bool isOk;
-    string seedHex;
-    string nonceHex;
-    string computorId;
-    string ip;
-    string secretSeed;
-};
-
 class SubmitSolutionWorkerV2 : public AsyncWorker
 {
 public:
@@ -304,7 +355,8 @@ public:
         : AsyncWorker(callback)
     {
         this->ip = ip;
-        this->solutionRaw = solutionRaw;
+        unsigned int size = ((RequestResponseHeader *)solutionRaw)->size();
+        this->solutionRaw.assign(solutionRaw, solutionRaw + size);
     }
 
     ~SubmitSolutionWorkerV2() {}
@@ -319,7 +371,7 @@ public:
             log("error", "Failed to connect to node " + ip);
             return;
         }
-        isOk = sendSocket.sendSolutionBytes(solutionRaw) && isOk;
+        isOk = sendSocket.sendSolutionBytes(solutionRaw.data()) && isOk;
         sendSocket.close();
     }
 
@@ -332,18 +384,26 @@ public:
 private:
     bool isOk;
     string ip;
-    unsigned char *solutionRaw;
+    vector<unsigned char> solutionRaw;
 };
 
 /////////// Native Funtions ///////////
 Napi::Value initVerifyThread(const Napi::CallbackInfo &info)
 {
     Number num = info[0].As<Number>();
-    Function cb = info[1].As<Function>();
+    string taskPath = info[1].As<String>().Utf8Value();
+    Function cb = info[2].As<Function>();
 
     while (threadStillRunning)
     {
         this_thread::sleep_for(chrono::milliseconds(500));
+    }
+
+    string error;
+    if (!loadBpp9000Task(taskPath, error))
+    {
+        Napi::Error::New(info.Env(), error).ThrowAsJavaScriptException();
+        return info.Env().Undefined();
     }
 
     VerifySolutionWorker *wk = new VerifySolutionWorker(num, cb);
@@ -379,14 +439,6 @@ Napi::Value getMiningCurrentMiningSeed(const Napi::CallbackInfo &info)
     return info.Env().Undefined();
 }
 
-Napi::Value sendSolution(const Napi::CallbackInfo &info)
-{
-    Function cb = info[5].As<Function>();
-    SubmitSolutionWorker *wk = new SubmitSolutionWorker(cb, info[0].As<Napi::String>(), info[1].As<Napi::String>(), info[2].As<Napi::String>(), info[3].As<Napi::String>(), info[4].As<Napi::String>());
-    wk->Queue();
-    return info.Env().Undefined();
-}
-
 Napi::Value sendSolutionV2(const Napi::CallbackInfo &info)
 {
     Function cb = info[2].As<Function>();
@@ -404,10 +456,12 @@ Napi::Buffer<unsigned char> prepareSolutionData(const Napi::CallbackInfo &info)
     string computorId = info[2].As<Napi::String>().Utf8Value();
     string secretSeed = info[3].As<Napi::String>().Utf8Value();
     string myIndentity = info[4].As<Napi::String>().Utf8Value();
+    unsigned int score = info[5].As<Napi::Number>().Uint32Value();
 
     if (nonceHex.length() != 64 || seedHex.length() != 64 || computorId.length() != 60 || secretSeed.length() != 55 || myIndentity.length() != 60)
     {
-        throw Napi::Error::New(info.Env(), "Invalid input data length");
+        Napi::Error::New(info.Env(), "Invalid input data length").ThrowAsJavaScriptException();
+        return Napi::Buffer<unsigned char>::New(info.Env(), 0);
     }
 
     __m256i computorPublicKey;
@@ -417,14 +471,10 @@ Napi::Buffer<unsigned char> prepareSolutionData(const Napi::CallbackInfo &info)
     hexToByte(seedHex.c_str(), seed, 32);
     getPublicKeyFromIdentity((const unsigned char *)computorId.c_str(), (unsigned char *)&computorPublicKey);
 
-    unsigned char *solutionRaw = new unsigned char[sizeof(RawSolution)];
-    prepareSolutionDataNative(computorPublicKey, nonce, seed, secretSeed.c_str(), myIndentity.c_str(), solutionRaw);
+    unsigned char solutionRaw[sizeof(RawSolution)];
+    prepareSolutionDataNative(computorPublicKey, nonce, seed, score, secretSeed.c_str(), myIndentity.c_str(), solutionRaw);
 
-    // Retunr js buffer
-    Napi::Env env = info.Env();
-    Napi::Buffer<unsigned char> buffer = Napi::Buffer<unsigned char>::New(env, solutionRaw, sizeof(RawSolution));
-
-    return buffer;
+    return Napi::Buffer<unsigned char>::Copy(info.Env(), solutionRaw, sizeof(RawSolution));
 }
 
 Napi::Value pushSolutionToVerifyQueue(const Napi::CallbackInfo &info)
@@ -443,9 +493,10 @@ Napi::Value pushSolutionToVerifyQueue(const Napi::CallbackInfo &info)
 
 Napi::Value checkScore(const Napi::CallbackInfo &info)
 {
-    int score = info[0].As<Napi::Number>().Int32Value();
+    unsigned int score = info[0].As<Napi::Number>().Uint32Value();
     int threshold = info[1].As<Napi::Number>().Int32Value();
-    int algo = info[2].As<Napi::Number>().Int32Value();
+    score_engine::AlgoType algo =
+        static_cast<score_engine::AlgoType>(info[2].As<Napi::Number>().Int32Value());
 
     return Napi::Boolean::New(info.Env(), ScoreFunctionType::isValidScore(score, algo) && ScoreFunctionType::isGoodScore(score, threshold, algo));
 }
@@ -469,9 +520,6 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
 
     exports.Set(Napi::String::New(env, "getMiningCurrentMiningSeed"),
                 Napi::Function::New(env, getMiningCurrentMiningSeed));
-
-    exports.Set(Napi::String::New(env, "sendSolution"),
-                Napi::Function::New(env, sendSolution));
 
     exports.Set(Napi::String::New(env, "sendSolutionV2"),
                 Napi::Function::New(env, sendSolutionV2));

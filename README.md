@@ -17,6 +17,12 @@ The documentation is divided into several sections:
 
 ![alt text](https://imgur.com/bT8K9Es.png)
 
+## Mining model
+
+Qatum accepts the Core v1.301.3 BPP9000 algorithm. A score is an error count from 0 to 8088, so lower is better and a nonce passes when `score <= difficulty`. The current Core default network threshold is 3838; pool operators set and persist the network threshold through `/difficulty`.
+
+A canonical 32-byte nonce uses algorithm byte `01`, mutation-count byte `01` through `0a`, reserved byte `00`, then 29 miner-controlled bytes. Legacy Addition and HyperIdentity nonces are rejected.
+
 ## Qatum Events Id
 
 ```ts

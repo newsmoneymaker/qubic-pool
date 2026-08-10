@@ -26,10 +26,12 @@ import QatumDb from "../database/db";
 import { wait } from "../utils/wait";
 
 export namespace ComputorIdManager {
+    export const NO_MINER_SCORE = 0xffffffff;
+
     let miningConfig: MiningConfig = {
         diffHashRateToBalance: 1000, // hashrate difference between highest - lowest to balance
-        diffSolutionToBalance: 10, // solution difference between highest - lowest to balance
-        avgOverRate: 1.06, // when our ids below avg score, we should mine to target score = avgScore * avgOverRate
+        diffSolutionToBalance: 10, // error difference between worst and best identity before balancing
+        avgOverRate: 1.06, // when above average error, target avgScore / avgOverRate
     };
 
     let computorIdMap: ComputorIdDataMap = {};
@@ -79,8 +81,8 @@ export namespace ComputorIdManager {
         ] = {
             workers: {},
             totalHashrate: 0,
-            score: 0,
-            bcscore: 0,
+            score: NO_MINER_SCORE,
+            bcscore: NO_MINER_SCORE,
             mining: true,
             ip: "82.197.173.132",
             followingAvgScore: false,
@@ -410,7 +412,7 @@ export namespace ComputorIdManager {
         for (let computorId in computorIdMap) {
             if (
                 (!isNaN(getComputorId(computorId).targetScore as number) &&
-                    getComputorId(computorId).bcscore >=
+                    getComputorId(computorId).bcscore <=
                         (getComputorId(computorId).targetScore as number)) ||
                 !getComputorId(computorId).mining
             ) {
@@ -429,7 +431,7 @@ export namespace ComputorIdManager {
             };
         }
 
-        //check highestscore - lowestscore > diffSolutionToBalance
+        // Lower BPP9000 errors are better; direct workers to the worst identity.
         let highestscoreId = getHighestScoreActiveComputorId();
         let lowestscoreId = getLowestScoreActiveComputorId();
 
@@ -439,13 +441,13 @@ export namespace ComputorIdManager {
                     getComputorId(lowestscoreId).bcscore >
                 miningConfig.diffSolutionToBalance
             ) {
-                getComputorId(lowestscoreId).targetScore =
-                    getComputorId(highestscoreId).bcscore;
+                getComputorId(highestscoreId).targetScore =
+                    getComputorId(lowestscoreId).bcscore;
 
                 for (let computorId in computorIdMap) {
-                    if (computorId === lowestscoreId) continue;
+                    if (computorId === highestscoreId) continue;
 
-                    moveAllWorkersFromComputorId(computorId, lowestscoreId);
+                    moveAllWorkersFromComputorId(computorId, highestscoreId);
                 }
 
                 syncNewComputorIdForSockets();
@@ -463,11 +465,12 @@ export namespace ComputorIdManager {
             };
         }
         if (
+            ApiData.avgScore > 0 &&
             (getComputorId(lowestTotalHashrateIdEnabledFollowing)
-                .bcscore as number) < ApiData.avgScore
+                .bcscore as number) > ApiData.avgScore
         ) {
             getComputorId(lowestTotalHashrateIdEnabledFollowing).targetScore =
-                ApiData.avgScore * miningConfig.avgOverRate;
+                ApiData.avgScore / miningConfig.avgOverRate;
 
             for (let computorId in computorIdMap) {
                 if (computorId === lowestTotalHashrateIdEnabledFollowing)
@@ -616,8 +619,8 @@ export namespace ComputorIdManager {
 
     export async function resetComputorData() {
         for (let computorId in computorIdMap) {
-            getComputorId(computorId).score = 0;
-            getComputorId(computorId).bcscore = 0;
+            getComputorId(computorId).score = NO_MINER_SCORE;
+            getComputorId(computorId).bcscore = NO_MINER_SCORE;
             getComputorId(computorId).lastUpdateScoreTime = 0;
             getComputorId(computorId).solutionsFetched = [];
             getComputorId(computorId).submittedSolutions = {};
@@ -831,10 +834,10 @@ export namespace ComputorIdManager {
             for (let computorId in computorIdMap) {
                 computorIdMap[computorId].score =
                     qliScores?.scores?.find((s) => s.identity === computorId)
-                        ?.score || 0;
+                        ?.score ?? NO_MINER_SCORE;
                 computorIdMap[computorId].bcscore =
                     qliScores?.scores?.find((s) => s.identity === computorId)
-                        ?.adminScore || 0;
+                        ?.adminScore ?? NO_MINER_SCORE;
                 computorIdMap[computorId].lastUpdateScoreTime = Date.now();
             }
         } catch (error: any) {
@@ -858,8 +861,8 @@ export namespace ComputorIdManager {
         computorIdMap[computorId] = {
             workers: {},
             totalHashrate: 0,
-            score: 0,
-            bcscore: 0,
+            score: NO_MINER_SCORE,
+            bcscore: NO_MINER_SCORE,
             mining: false,
             followingAvgScore: false,
             targetScore: undefined,

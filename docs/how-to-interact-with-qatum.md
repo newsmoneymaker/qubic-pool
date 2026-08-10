@@ -36,7 +36,7 @@ These three packets will be sent by the server as well if it responds to the `Su
 // NewDifficultyPacket
 {
     id: 6;
-    difficulty: 123; // number : solution threshold that the client will use to determine whether or not a nonce is valid to the pool
+    difficulty: 3838; // integer BPP9000 error threshold; a nonce passes when score <= difficulty
 }
 ```
 
@@ -66,7 +66,7 @@ When the client found a nonce, they should submit to the pool immediately using 
 ```ts
 {
     id: 4;
-    nonce: "81fc8bb834fb7e50bedb54609b25258eeba39a6be69ebbbd8982121d7639b95b"; // string : hex format of nonce (32 bytes)
+    nonce: "0101000000000000000000000000000000000000000000000000000000000000"; // 32 bytes: algo 01, mutation count 01..0a, reserved byte 00, then miner data
     seed: "81fc8bb834fb7e50bedb54609b25258eeba39a6be69ebbbd8982121d7639b95b"; // string : hex format of seed (32 bytes)
     computorId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // string : computor id that the nonce belongs to
 }

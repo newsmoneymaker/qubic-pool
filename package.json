@@ -4,7 +4,7 @@
     "description": "",
     "main": "index.js",
     "scripts": {
-        "test": "echo \"Error: no test specified\" && exit 1",
+        "test": "npm run build && node --test test/bpp9000.test.js",
         "configure": "node-gyp configure",
         "build": "node-gyp build && npx tsc",
         "start": "node ts-build/index.js",

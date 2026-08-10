@@ -8,7 +8,7 @@ import { SolutionManager } from "./solution-manager";
 import {
     DifficultyConfig,
     PaymentQutilData,
-    Solution,
+    SolutionNetState,
     SolutionResult,
 } from "../types/type";
 import fs from "fs";
@@ -19,6 +19,11 @@ import Explorer from "../utils/explorer";
 import { QubicHelper } from "@qubic-lib/qubic-ts-library/dist/qubicHelper";
 import crypto from "@qubic-lib/qubic-ts-library";
 import { QubicDefinitions } from "@qubic-lib/qubic-ts-library/dist/QubicDefinitions";
+import {
+    BPP9000_ALGO,
+    BPP9000_MAX_SCORE,
+    isCanonicalBpp9000Nonce,
+} from "../utils/bpp9000";
 
 interface Addon {
     initLogger: (cb: (type: string, msg: string) => void) => void;
@@ -27,17 +32,10 @@ interface Addon {
         ip: string,
         cb: (miningSeed: string, tick: number) => void
     ) => void;
-    sendSolution: (
-        ip: string,
-        nonce: string,
-        miningSeed: string,
-        id: string,
-        secretSeed: string,
-        cb: (isOK: boolean) => void
-    ) => boolean;
     stopVerifyThread: () => void;
     initVerifyThread: (
         threads: number,
+        taskPath: string,
         cb: ({ md5Hash, resultScore }: SolutionResult) => void
     ) => void;
     pushSolutionToVerifyQueue: (
@@ -58,7 +56,8 @@ interface Addon {
         seedHex: string,
         computorId: string,
         secretSeed: string,
-        myIndentity: string
+        myIndentity: string,
+        score: number
     ) => Buffer;
     sendSolutionV2: (
         ip: string,
@@ -68,7 +67,7 @@ interface Addon {
 }
 let addon: Addon = bindings("q");
 
-const RawSolutionSize = 168; // 168 bytes
+const RawSolutionSize = 172;
 
 namespace NodeManager {
     export let internalAddon = addon;
@@ -101,7 +100,7 @@ namespace NodeManager {
         net: Number(process.env.INITIAL_NET_DIFFICULTY),
     };
 
-    export let solutionsToSubmitQueue: Solution[] = [];
+    export let solutionsToSubmitQueue: SolutionNetState[] = [];
 
     export let initedVerifyThread: boolean = false;
 
@@ -213,7 +212,35 @@ namespace NodeManager {
                 )
             );
 
-            solutionsToSubmitQueue = diskSolutionsToSubmitQueue;
+            const scoredSolutions = diskSolutionsToSubmitQueue.filter(
+                (solution: Partial<SolutionNetState>) =>
+                    solution.isSolution && Number.isInteger(solution.resultScore)
+            );
+            if (
+                scoredSolutions.length !== diskSolutionsToSubmitQueue.length
+            ) {
+                LOG(
+                    "warning",
+                    `dropped ${
+                        diskSolutionsToSubmitQueue.length -
+                        scoredSolutions.length
+                    } legacy queued solutions without a verified score`
+                );
+            }
+            const validSolutions = scoredSolutions.filter(
+                (solution: SolutionNetState) =>
+                    solution.algo === BPP9000_ALGO &&
+                    isCanonicalBpp9000Nonce(solution.nonce)
+            );
+            if (validSolutions.length !== scoredSolutions.length) {
+                LOG(
+                    "warning",
+                    `dropped ${
+                        scoredSolutions.length - validSolutions.length
+                    } queued solutions from obsolete mining algorithms`
+                );
+            }
+            solutionsToSubmitQueue = validSolutions;
         } catch (error: any) {
             if (error.message.includes("no such file or directory")) {
                 LOG(
@@ -284,8 +311,26 @@ namespace NodeManager {
         return deletedIps.includes(checkTickIp.ip);
     }
 
+    function validateDifficulty(candidate: DifficultyConfig) {
+        if (
+            !Number.isInteger(candidate.pool) ||
+            !Number.isInteger(candidate.net) ||
+            candidate.pool < 1 ||
+            candidate.net < 1 ||
+            candidate.pool > BPP9000_MAX_SCORE ||
+            candidate.net > BPP9000_MAX_SCORE ||
+            candidate.pool < candidate.net
+        ) {
+            throw new Error(
+                `BPP9000 difficulty must use integer scores from 1 to ${BPP9000_MAX_SCORE} with pool >= net`
+            );
+        }
+    }
+
     export function setDifficulty(newDiff: { pool?: number; net?: number }) {
-        difficulty = { ...difficulty, ...newDiff };
+        const candidate = { ...difficulty, ...newDiff };
+        validateDifficulty(candidate);
+        difficulty = candidate;
 
         //broadcast
         SocketManager.broadcast(
@@ -389,24 +434,23 @@ namespace NodeManager {
                     let rawSolutionData = NodeManager.prepareSolutionData(
                         solution.nonce,
                         solution.seed,
-                        solution.computorId
+                        solution.computorId,
+                        solution.resultScore
                     );
                     let signedSolution =
                         await NodeManager.signRawSolutionData(rawSolutionData);
 
                     await sendSolutionV2(signedSolution);
 
-                    // await sendSolution(
-                    //     solution.nonce,
-                    //     solution.seed,
-                    //     solution.computorId
-                    // );
                     LOG("node", `solution submitted: ${solution.md5Hash}`);
                     solutionsToSubmitQueue.shift();
                 }
                 isProcessing = false;
             } catch (e: any) {
-                if (solution) solutionsToSubmitQueue.push(solution);
+                if (solution) {
+                    solutionsToSubmitQueue.shift();
+                    solutionsToSubmitQueue.push(solution);
+                }
                 isProcessing = false;
                 LOG(
                     "error",
@@ -456,21 +500,24 @@ namespace NodeManager {
             SolutionManager.getSolutionFromClusterVerifying(md5Hash);
 
         if (theSolution) {
-            if (isSolution) solutionsToSubmitQueue.push(theSolution);
-
-            SolutionManager.markAsVerified(md5Hash, {
+            const verified = SolutionManager.markAsVerified(md5Hash, {
                 isShare,
                 isSolution,
                 resultScore,
                 algo,
             });
+            if (verified?.isSolution) solutionsToSubmitQueue.push(verified);
         }
     }
 
     export function initVerifyThread(threads: number) {
         gthreads = threads;
         LOG("node", "init verify thread with " + threads + " threads");
-        addon.initVerifyThread(threads, handleOnVerifiedSolution);
+        addon.initVerifyThread(
+            threads,
+            `${DATA_PATH}/bpp9000.task`,
+            handleOnVerifiedSolution
+        );
         setTimeout(() => {
             initedVerifyThread = true;
         }, ONE_SECOND * 5);
@@ -507,6 +554,7 @@ namespace NodeManager {
 
     export async function init(ips: string, secretSeed: string) {
         LOG("node", "init node manager");
+        validateDifficulty(difficulty);
         RELIABLE_NODES_API = process.env.RELIABLE_NODES_API || "";
         if (!RELIABLE_NODES_API)
             LOG(
@@ -533,30 +581,6 @@ namespace NodeManager {
         myPublicKey = idPackage.publicKey;
         myIndentity = idPackage.publicId;
         LOG("node", "my identity: " + myIndentity);
-
-        let rawSolutionData = prepareSolutionData(
-            "669ebda227593c9e1a39cf9bc56dbef4a3643e54620ad92ae2fbeeab6fba6b696448a30bb98da6355837c394bab36cbea224ae45ab7020d8ad16a771a04662fa".substring(
-                64
-            ),
-            "669ebda227593c9e1a39cf9bc56dbef4a3643e54620ad92ae2fbeeab6fba6b696448a30bb98da6355837c394bab36cbea224ae45ab7020d8ad16a771a04662fa".substring(
-                0,
-                64
-            ),
-            "MLABBWNRZZXKSETUIWDJFZXIWKCBBZXKQAXFTOWPEEIFXFKHOSHKWEPAGXJN"
-        );
-
-        let signedSolution = await signRawSolutionData(rawSolutionData);
-
-        try {
-            await sendSolutionV2(signedSolution);
-            LOG("node", "test solution sent successfully");
-        } catch (error: any) {
-            LOG(
-                "error",
-                "NodeManager.init: failed to send test solution: " +
-                    error.message
-            );
-        }
 
         await initToNodeSocket();
     }
@@ -600,7 +624,8 @@ namespace NodeManager {
     export function prepareSolutionData(
         nonceHex: string,
         seedHex: string,
-        computorId: string
+        computorId: string,
+        score: number
     ): Buffer {
         if (nonceHex.length !== 64 || seedHex.length !== 64) {
             throw new Error(
@@ -611,6 +636,9 @@ namespace NodeManager {
             throw new Error(
                 `Invalid computorId length: ${computorId.length}, expected: 60`
             );
+        }
+        if (!Number.isInteger(score) || score < 0 || score > BPP9000_MAX_SCORE) {
+            throw new Error(`Invalid BPP9000 score: ${score}`);
         }
         if (!myIndentity || myIndentity.length !== 60) {
             throw new Error(
@@ -623,36 +651,10 @@ namespace NodeManager {
             seedHex,
             computorId,
             currentSecretSeed,
-            myIndentity
+            myIndentity,
+            score
         );
         return buff;
-    }
-
-    export async function sendSolution(
-        nonceHex: string,
-        seedHex: string,
-        computorId: string
-    ): Promise<boolean> {
-        return new Promise(async (resolve, reject) => {
-            let ip = await getRandomIpFromList();
-            if (!ip) {
-                return reject(new Error("ip to submit not found"));
-            }
-            addon.sendSolution(
-                ip,
-                nonceHex,
-                seedHex,
-                computorId,
-                currentSecretSeed,
-                (isOK: boolean) => {
-                    if (isOK) {
-                        resolve(isOK);
-                    } else {
-                        reject(new Error("failed to send solution"));
-                    }
-                }
-            );
-        });
     }
 
     export async function sendSolutionV2(data: Uint8Array): Promise<boolean> {

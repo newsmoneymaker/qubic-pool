@@ -27,7 +27,7 @@ export interface Transaction {
     tickNumber: number;
     inputType: number;
     inputSize: number;
-    inputHex: string; // 64 bytes in hex format : firt 32 bytes is the seed, last 32 bytes is the nonce, only available if inputType is 2 (solution tx) | https://github.com/qubic/core/blob/df0f5a551ce01be2b805060858c8ffe4e320a0e3/src/mining/mining.h#L5
+    inputHex: string; // Solution input: 32-byte seed + 32-byte nonce, optionally followed by the 4-byte score and 4 reserved bytes.
     signatureHex: string;
     txId: string;
 }
@@ -167,8 +167,8 @@ export interface ComputorEditableFields {
 
 export interface MiningConfig {
     diffHashRateToBalance: number; // hashrate difference between highest - lowest to balance
-    diffSolutionToBalance: number; // solution difference between highest - lowest to balance
-    avgOverRate: number; // when our ids below avg score, we should mine to target score = avgScore * avgOverRate
+    diffSolutionToBalance: number; // error difference between worst and best identity before balancing
+    avgOverRate: number; // target divisor when an identity has a worse error score than average
 }
 
 export interface TickInfo {

@@ -48,11 +48,12 @@ CLUSTER_PORT = 3002
 NODE_IPS = "0.0.0.0,127.0.0.1" # qubic nodes ip, should add 4 ips with highest ticks in https://app.qubic.li/network/live
 SECRET_SEED = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" # qubic secret seed used to submit solution (must has at least 1 billion qubic) and pay reward for miners
 
-# POOL equal to  NET --> Solo Mode
-# POOL less than NET  --> Share Mode
-# NET_DIFFICULTY need to be same as current qubic solution threshold
-INITIAL_POOL_DIFFICULTY = 80
-INITIAL_NET_DIFFICULTY = 80
+# BPP9000 scores are errors, so lower is better and score <= threshold passes.
+# POOL equal to NET --> Solo Mode
+# POOL greater than NET --> Share Mode
+# Keep NET_DIFFICULTY aligned manually with the current Qubic threshold (3838 at Core v1.301.3).
+INITIAL_POOL_DIFFICULTY = 3838
+INITIAL_NET_DIFFICULTY = 3838
 ```
 Example for `verify` mode
 
@@ -63,11 +64,12 @@ MODE = "verify" # main | verify
 
 MAX_VERIFICATION_THREADS = 1 # remove this line to use max threads
 
-# POOL equal to  NET --> Solo Mode
-# POOL less than NET  --> Share Mode
-# NET_DIFFICULTY need to be same as current qubic solution threshold
-INITIAL_POOL_DIFFICULTY = 80
-INITIAL_NET_DIFFICULTY = 80
+# BPP9000 scores are errors, so lower is better and score <= threshold passes.
+# POOL equal to NET --> Solo Mode
+# POOL greater than NET --> Share Mode
+# Keep NET_DIFFICULTY aligned manually with the current Qubic threshold (3838 at Core v1.301.3).
+INITIAL_POOL_DIFFICULTY = 3838
+INITIAL_NET_DIFFICULTY = 3838
 
 # only set when MODE = "verify"
 CLUSTER_MAIN_SERVER = "host:port" # qatum main server which this verification server will help

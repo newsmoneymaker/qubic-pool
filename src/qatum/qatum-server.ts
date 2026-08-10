@@ -10,6 +10,7 @@ import { SocketManager } from "../managers/socket-manager";
 import { SolutionManager } from "../managers/solution-manager";
 import WorkerManager from "../managers/worker-manager";
 import { RateLimiterMemory } from "rate-limiter-flexible";
+import { isCanonicalBpp9000Nonce } from "../utils/bpp9000";
 
 const rateLimitOptions = {
     points: 10,
@@ -17,6 +18,7 @@ const rateLimitOptions = {
 };
 
 const rateLimiter = new RateLimiterMemory(rateLimitOptions);
+const HEX_32_BYTES = /^[0-9a-f]{64}$/i;
 
 namespace QatumServer {
     export async function createServer(port: number): Promise<void> {
@@ -122,18 +124,18 @@ namespace QatumServer {
 
                                 if (
                                     jsonObjTyped.computorId.length !== 60 ||
-                                    jsonObjTyped.nonce.length !== 64 ||
-                                    jsonObjTyped.seed.length !== 64
+                                    !HEX_32_BYTES.test(jsonObjTyped.seed) ||
+                                    !isCanonicalBpp9000Nonce(jsonObjTyped.nonce)
                                 ) {
                                     throw new Error(
-                                        "invalid submit packet (wrong length)"
+                                        "invalid submit packet (BPP9000 nonce required)"
                                     );
                                 }
 
                                 if (
                                     jsonObjTyped.seed.toLocaleLowerCase() !==
                                         NodeManager.getMiningSeed().toLocaleLowerCase() ||
-                                    parseInt(jsonObjTyped.seed, 16) === 0
+                                    /^0{64}$/.test(jsonObjTyped.seed)
                                 ) {
                                     if (!process.env.QATUM_ACCEPT_ALL_SEED)
                                         throw new Error("invalid seed");

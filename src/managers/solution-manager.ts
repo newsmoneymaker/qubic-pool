@@ -368,22 +368,25 @@ namespace SolutionManager {
         let solution =
             (solutionVerifyingQueue.get(md5Hash) as Solution) ||
             (solutionClusterVerifyingQueue.get(md5Hash) as Solution);
-        solutionVerifiedQueue.set(md5Hash, {
+        if (!solution) return null;
+
+        const verified: SolutionNetState = {
             ...solution,
             isSolution,
             isShare,
             isWritten: false,
             resultScore,
             algo,
-        });
+        };
+        solutionVerifiedQueue.set(md5Hash, verified);
         solutionVerifyingQueue.delete(md5Hash);
         solutionClusterVerifyingQueue.delete(md5Hash);
 
         //we only store solution
         if (isSolution || isShare)
-            QatumDb.insertSolution(
-                solutionVerifiedQueue.get(md5Hash) as SolutionNetState
-            );
+            QatumDb.insertSolution(verified);
+
+        return verified;
     }
 
     export function isEmpty() {

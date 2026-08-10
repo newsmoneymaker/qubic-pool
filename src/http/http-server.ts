@@ -401,7 +401,7 @@ namespace HttpServer {
             res.send({
                 ...WorkerManager.getGlobalStats(),
                 isShareModeEpoch:
-                    NodeManager.difficulty.net !== NodeManager.difficulty.pool,
+                    NodeManager.difficulty.pool > NodeManager.difficulty.net,
                 epoch: Explorer.ticksData.tickInfo.epoch,
                 estimatedIts: ApiData.estimatedIts,
                 solutionsPerHour: ApiData.solutionsPerHour,
@@ -437,7 +437,12 @@ namespace HttpServer {
                     return;
                 }
 
-                NodeManager.setDifficulty(difficulty);
+                try {
+                    NodeManager.setDifficulty(difficulty);
+                } catch (error: any) {
+                    res.status(400).send({ error: error.message });
+                    return;
+                }
                 await NodeManager.saveToDb();
                 res.status(200).send({
                     isOk: true,

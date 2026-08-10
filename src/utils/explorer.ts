@@ -82,11 +82,12 @@ namespace Explorer {
             transaction.destId ===
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFXIB" &&
             transaction.inputType === 2 &&
-            transaction.inputHex.length === 128
+            (transaction.inputHex.length === 128 ||
+                transaction.inputHex.length === 144)
         ) {
             return {
                 miningSeed: transaction.inputHex.slice(0, 64),
-                nonce: transaction.inputHex.slice(64),
+                nonce: transaction.inputHex.slice(64, 128),
             };
         }
 
