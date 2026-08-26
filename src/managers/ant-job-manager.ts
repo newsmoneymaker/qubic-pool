@@ -3,7 +3,7 @@ import LOG from "../utils/logger";
 import NodeManager from "./node-manager";
 import QatumEvents from "../qatum/qatum-events";
 import { SocketManager } from "./socket-manager";
-import { AntJob } from "../types/type";
+import { AntJob, QatumSocket } from "../types/type";
 import {
     ANT_ROOT_INDEX_IN_TICK,
     ANT_ROOT_PARENT_SCORE,
@@ -93,6 +93,15 @@ namespace AntJobManager {
         );
         broadcast();
         return true;
+    }
+
+    // The job names the computor whose tree the child joins, so a worker moved to a different
+    // identity needs a fresh job, not just a NEW_COMPUTOR_ID packet - otherwise it keeps mining for
+    // the identity it was moved off until the next anchor rotation.
+    export function sendJobTo(socket: QatumSocket, computorId: string) {
+        const job = getCurrentJob();
+        if (!job || !socket) return;
+        socket.write(QatumEvents.getNewJobPacket(job, computorId));
     }
 
     // Each socket gets the job addressed to the computor it was assigned.

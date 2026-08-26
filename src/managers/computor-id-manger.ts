@@ -27,6 +27,7 @@ import {
     ANT_SOLUTION_SECURITY_DEPOSIT,
     antSolutionKey,
 } from "../utils/bpp9000";
+import AntJobManager from "./ant-job-manager";
 import { wait } from "../utils/wait";
 
 export namespace ComputorIdManager {
@@ -422,6 +423,9 @@ export namespace ComputorIdManager {
                     )
                 );
                 thisSocket.computorId = currentComputorId as string;
+                // The job carries the computor, so the reassignment only takes effect once the
+                // worker has a job naming the new one.
+                AntJobManager.sendJobTo(thisSocket, currentComputorId as string);
             }
         }
     }
@@ -616,6 +620,7 @@ export namespace ComputorIdManager {
                     );
                     SocketManager.getSocket(candicate.uuid).computorId =
                         lowestTotalHashrateId;
+                    AntJobManager.sendJobTo(thisSocket, lowestTotalHashrateId);
                 }
             }
         }
