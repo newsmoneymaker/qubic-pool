@@ -48,8 +48,8 @@ CLUSTER_PORT = 3002
 NODE_IPS = "0.0.0.0,127.0.0.1" # qubic nodes ip, should add 4 ips with highest ticks in https://app.qubic.li/network/live
 SECRET_SEED = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" # qubic secret seed used to submit solution (must has at least 1 billion qubic) and pay reward for miners
 
-# BPP9000 scores are errors, so lower is better and score <= threshold passes.
-# Scores are error counts, so a HIGHER number is an easier target.
+# BPP9000 scores are error counts: lower is better, and a solution passes when score <= threshold.
+# So a HIGHER difficulty number is an EASIER target.
 # POOL equal to NET --> Solo Mode
 # POOL greater than NET --> Share Mode
 # NET is no longer yours to set: the pool reads the epoch threshold from the node and follows it.
@@ -66,8 +66,8 @@ MODE = "verify" # main | verify
 
 MAX_VERIFICATION_THREADS = 1 # remove this line to use max threads
 
-# BPP9000 scores are errors, so lower is better and score <= threshold passes.
-# Scores are error counts, so a HIGHER number is an easier target.
+# BPP9000 scores are error counts: lower is better, and a solution passes when score <= threshold.
+# So a HIGHER difficulty number is an EASIER target.
 # POOL equal to NET --> Solo Mode
 # POOL greater than NET --> Share Mode
 # NET is no longer yours to set: the pool reads the epoch threshold from the node and follows it.
@@ -78,6 +78,29 @@ INITIAL_NET_DIFFICULTY = 4000
 # only set when MODE = "verify"
 CLUSTER_MAIN_SERVER = "host:port" # qatum main server which this verification server will help
 ```
+
+##### Ant colony requirements
+
+Mining is ant colony on bpp9000, which adds three things a pool operator has to get right. The pool
+refuses to hand out work rather than mine into a void if any of them is wrong, and `GET /status`
+(`canMineAnt`, `antTaskMismatch`, `currentAnchor`) says which.
+
+1. **The task file.** `data/bpp9000.task` must be the epoch's canonical task. The pool checks its
+   topology/data hashes against the ones the node reports and halts on a mismatch — the node scores
+   with *its* task, so a wrong one makes every claimed score wrong and forfeits a deposit each time.
+
+2. **Fund every mining computor with at least 1,000,000 QU.** A solution reaches the chain as a
+   transaction the *computor* publishes, staking a refundable `SOLUTION_SECURITY_DEPOSIT` of
+   1,000,000 QU. It comes back when the node's recompute matches the claimed score. An identity that
+   cannot cover it publishes nothing, so its workers mine for free — the id manager flags this.
+
+3. **Submit to a node that holds the computor's seed.** The pool only hands the solution to the
+   computor (an off-chain broadcast); that computor's own node is what publishes the transaction.
+   `SECRET_SEED`'s identity signs the broadcast and needs enough QU to clear the node's message
+   dissemination threshold, but it never funds a deposit.
+
+Miners must speak Qatum protocol v2 (see `how-to-interact-with-qatum.md`). Older clients are refused:
+the network drops the solutions they can build, so there is nothing for them to mine.
 
 # Frontend
 
