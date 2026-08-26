@@ -583,34 +583,6 @@ Napi::Value sendSolutionV2(const Napi::CallbackInfo &info)
     return info.Env().Undefined();
 }
 
-Napi::Buffer<unsigned char> prepareSolutionData(const Napi::CallbackInfo &info)
-{
-    string nonceHex = info[0].As<Napi::String>().Utf8Value();
-    string seedHex = info[1].As<Napi::String>().Utf8Value();
-    string computorId = info[2].As<Napi::String>().Utf8Value();
-    string secretSeed = info[3].As<Napi::String>().Utf8Value();
-    string myIndentity = info[4].As<Napi::String>().Utf8Value();
-    unsigned int score = info[5].As<Napi::Number>().Uint32Value();
-
-    if (nonceHex.length() != 64 || seedHex.length() != 64 || computorId.length() != 60 || secretSeed.length() != 55 || myIndentity.length() != 60)
-    {
-        Napi::Error::New(info.Env(), "Invalid input data length").ThrowAsJavaScriptException();
-        return Napi::Buffer<unsigned char>::New(info.Env(), 0);
-    }
-
-    __m256i computorPublicKey;
-    unsigned char nonce[32];
-    unsigned char seed[32];
-    hexToByte(nonceHex.c_str(), nonce, 32);
-    hexToByte(seedHex.c_str(), seed, 32);
-    getPublicKeyFromIdentity((const unsigned char *)computorId.c_str(), (unsigned char *)&computorPublicKey);
-
-    unsigned char solutionRaw[sizeof(RawSolution)];
-    prepareSolutionDataNative(computorPublicKey, nonce, seed, score, secretSeed.c_str(), myIndentity.c_str(), solutionRaw);
-
-    return Napi::Buffer<unsigned char>::Copy(info.Env(), solutionRaw, sizeof(RawSolution));
-}
-
 Napi::Value pushSolutionToVerifyQueue(const Napi::CallbackInfo &info)
 {
     string seed = info[0].As<Napi::String>().Utf8Value();
@@ -735,9 +707,6 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
 
     exports.Set(Napi::String::New(env, "sendSolutionV2"),
                 Napi::Function::New(env, sendSolutionV2));
-
-    exports.Set(Napi::String::New(env, "prepareSolutionData"),
-                Napi::Function::New(env, prepareSolutionData));
 
     exports.Set(Napi::String::New(env, "initLogger"),
                 Napi::Function::New(env, initLogger));

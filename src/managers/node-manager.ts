@@ -81,14 +81,6 @@ interface Addon {
         secretSeed: string,
         cb: (tick: number, txhash: string) => void
     ) => void;
-    prepareSolutionData: (
-        nonceHex: string,
-        seedHex: string,
-        computorId: string,
-        secretSeed: string,
-        myIndentity: string,
-        score: number
-    ) => Buffer;
     sendSolutionV2: (
         ip: string,
         data: Uint8Array,
@@ -97,7 +89,6 @@ interface Addon {
 }
 let addon: Addon = bindings("q");
 
-const RawSolutionSize = 172;
 // 8-byte header + 96-byte BroadcastMessage envelope + 48-byte AntSolutionBroadcastPayload.
 const RawAntSolutionSize = 152;
 // How much older than the current tick an anchor is allowed to get before it is rotated. Far inside
@@ -700,14 +691,10 @@ namespace NodeManager {
     export async function signRawSolutionData(
         data: Uint8Array
     ): Promise<Uint8Array> {
-        // Both the legacy solution packet and the ant broadcast are signed the same way: K12 over
-        // everything past the request header, signature appended.
-        if (
-            data.length !== RawSolutionSize &&
-            data.length !== RawAntSolutionSize
-        ) {
+        // K12 over everything past the request header, signature appended.
+        if (data.length !== RawAntSolutionSize) {
             throw new Error(
-                `Invalid data size: ${data.length}, expected: ${RawSolutionSize} or ${RawAntSolutionSize}`
+                `Invalid data size: ${data.length}, expected: ${RawAntSolutionSize}`
             );
         }
         // check if private key or public key is all zero
@@ -736,42 +723,6 @@ namespace NodeManager {
 
         // return signed data
         return signedData;
-    }
-
-    export function prepareSolutionData(
-        nonceHex: string,
-        seedHex: string,
-        computorId: string,
-        score: number
-    ): Buffer {
-        if (nonceHex.length !== 64 || seedHex.length !== 64) {
-            throw new Error(
-                `Invalid nonce or seed length: nonce(${nonceHex.length}), seed(${seedHex.length})`
-            );
-        }
-        if (computorId.length !== 60) {
-            throw new Error(
-                `Invalid computorId length: ${computorId.length}, expected: 60`
-            );
-        }
-        if (!Number.isInteger(score) || score < 0 || score > BPP9000_MAX_SCORE) {
-            throw new Error(`Invalid BPP9000 score: ${score}`);
-        }
-        if (!myIndentity || myIndentity.length !== 60) {
-            throw new Error(
-                "Identity is not set, please init node manager first"
-            );
-        }
-
-        let buff = addon.prepareSolutionData(
-            nonceHex,
-            seedHex,
-            computorId,
-            currentSecretSeed,
-            myIndentity,
-            score
-        );
-        return buff;
     }
 
     // Stage 1 of an ant submission: hand the solution to the computor that owns the tree. That

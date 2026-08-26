@@ -938,76 +938,8 @@ struct Socket
     }
 };
 
-// 172 bytes
-struct RawSolution
-{
-    RequestResponseHeader header;
-    BroadcastMessage message;
-    unsigned char solutionMiningSeed[32];
-    unsigned char solutionNonce[32];
-    unsigned int solutionScore;
-};
-static_assert(sizeof(RawSolution) == 172, "RawSolution must match Core's solution message");
-
-bool prepareSolutionDataNative(__m256i &computorPublicKey, unsigned char *nonce, unsigned char *randomSeed, unsigned int score, const char *secretSeed, const char *indentity, unsigned char *solution)
-{
-    RawSolution packet;
-
-    packet.header.checkAndSetSize(sizeof(packet) + SIGNATURE_SIZE);
-    packet.header.setDejavu(0);
-    packet.header.setType(BroadcastMessage::type);
-
-    uint8_t signingPublicKey[32] = {0};
-    uint8_t privateKey[32] = {0};
-    uint8_t subseed[32] = {0};
-
-    getSubseedFromSeed((uint8_t *)secretSeed, subseed);
-    getPrivateKeyFromSubSeed(subseed, privateKey);
-    getPublicKeyFromIdentity((const unsigned char *)indentity, signingPublicKey);
-
-    memcpy(packet.message.sourcePublicKey, signingPublicKey, sizeof(packet.message.sourcePublicKey));
-    memcpy(packet.message.destinationPublicKey, &computorPublicKey, sizeof(packet.message.destinationPublicKey));
-
-    unsigned char sharedKeyAndGammingNonce[64];
-    memset(sharedKeyAndGammingNonce, 0, 32);
-
-    // If provided seed is the for computor public key, generate sharedKey into first 32 bytes to encrypt message
-    if (memcmp(&computorPublicKey, signingPublicKey, 32) == 0)
-    {
-        getSharedKey(privateKey, (const unsigned char *)&computorPublicKey, sharedKeyAndGammingNonce);
-    }
-
-    // Last 32 bytes of sharedKeyAndGammingNonce is randomly created so that gammingKey[0] = 0 (MESSAGE_TYPE_SOLUTION)
-    unsigned char gammingKey[32];
-    do
-    {
-        _rdrand64_step((unsigned long long *)&packet.message.gammingNonce[0]);
-        _rdrand64_step((unsigned long long *)&packet.message.gammingNonce[8]);
-        _rdrand64_step((unsigned long long *)&packet.message.gammingNonce[16]);
-        _rdrand64_step((unsigned long long *)&packet.message.gammingNonce[24]);
-        memcpy(&sharedKeyAndGammingNonce[32], packet.message.gammingNonce, 32);
-        KangarooTwelve64To32(sharedKeyAndGammingNonce, gammingKey);
-    } while (gammingKey[0]);
-
-    unsigned char gamma[32 + 32 + sizeof(packet.solutionScore)];
-    KangarooTwelve(gammingKey, sizeof(gammingKey), gamma, sizeof(gamma));
-    for (unsigned int i = 0; i < 32; i++)
-    {
-        packet.solutionMiningSeed[i] = randomSeed[i] ^ gamma[i];
-        packet.solutionNonce[i] = nonce[i] ^ gamma[i + 32];
-    }
-    for (unsigned int i = 0; i < sizeof(packet.solutionScore); i++)
-    {
-        ((unsigned char *)&packet.solutionScore)[i] = ((unsigned char *)&score)[i] ^ gamma[i + 64];
-    }
-
-    memcpy(solution, &packet, sizeof(packet));
-
-    return true;
-}
-
 // 220 bytes: header + BroadcastMessage envelope + the 48-byte ant payload. The 64-byte signature is
-// appended by the caller (signRawSolutionData), exactly as for RawSolution.
+// appended by the caller (signRawSolutionData).
 struct RawAntSolution
 {
     RequestResponseHeader header;
@@ -1021,9 +953,9 @@ static_assert(sizeof(RawAntSolution) == sizeof(RequestResponseHeader) + sizeof(B
 // node validates it, then publishes the on-chain transaction and funds the 1,000,000 QU deposit
 // itself - this side never builds or signs that transaction.
 //
-// Identical to prepareSolutionDataNative except for two things: the gamming nonce is rerolled until
-// gammingKey[0] == MESSAGE_TYPE_ANT_SOLUTION (the node switches on that byte), and the encrypted
-// payload is the 48-byte AntSolutionBroadcastPayload.
+// The gamming nonce is rerolled until gammingKey[0] == MESSAGE_TYPE_ANT_SOLUTION, because that byte
+// is what the node switches on to decide what the message is; the payload is then the 48-byte
+// AntSolutionBroadcastPayload, gamma-XORed as one block.
 //
 // `indentity` is the pool's own signing identity and must hold at least
 // MESSAGE_DISSEMINATION_THRESHOLD QU, or a non-computor node drops the broadcast unread.
