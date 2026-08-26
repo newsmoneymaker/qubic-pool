@@ -892,6 +892,36 @@ struct Socket
         // END_RESPONSE with no tick data: the tick is empty. The query itself succeeded.
         return true;
     }
+
+    // Walks back from `fromTick` until a tick that actually carries an anchor. Runs on ONE socket:
+    // every probe of an empty tick ends in an END_RESPONSE that costs a full receive timeout, so
+    // reconnecting per tick would turn a run of empty ticks into a minutes-long stall.
+    // Returns 1 on success, 0 if nothing anchored within maxWalkBack, -1 if the node stopped answering.
+    int resolveAnchor(unsigned int fromTick, unsigned int maxWalkBack,
+                      unsigned int &resolvedTick, unsigned char anchorDigest[32])
+    {
+        resolvedTick = 0;
+        for (unsigned int i = 0; i < maxWalkBack; i++)
+        {
+            if (fromTick <= i)
+            {
+                break;
+            }
+            const unsigned int tick = fromTick - i;
+
+            bool isEmpty = true;
+            if (!getAnchorForTick(tick, anchorDigest, isEmpty))
+            {
+                return -1;
+            }
+            if (!isEmpty)
+            {
+                resolvedTick = tick;
+                return 1;
+            }
+        }
+        return 0;
+    }
 };
 
 // 172 bytes

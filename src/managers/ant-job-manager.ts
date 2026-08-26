@@ -4,11 +4,11 @@ import NodeManager from "./node-manager";
 import QatumEvents from "../qatum/qatum-events";
 import { SocketManager } from "./socket-manager";
 import { AntJob } from "../types/type";
-import { ANT_ROOT_INDEX_IN_TICK, ANT_ROOT_TICK } from "../utils/bpp9000";
-
-// Root nodes record the worst possible score, so any child beats them; the threshold is the only
-// real gate at depth 1.
-export const ANT_ROOT_PARENT_SCORE = 0xffffffff;
+import {
+    ANT_ROOT_INDEX_IN_TICK,
+    ANT_ROOT_PARENT_SCORE,
+    ANT_ROOT_TICK,
+} from "../utils/bpp9000";
 
 // Jobs rotate with the anchor (every few hundred ticks) but an anchor stays valid for the node's
 // freshnessWindow (15000 ticks). Rejecting a submit just because its job is no longer current would

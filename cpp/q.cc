@@ -372,13 +372,15 @@ private:
     bool isOk = false;
 };
 
-// Resolves one tick's anchor digest. An empty tick carries no anchor at all, so `isEmpty` true means
-// "pick another tick" - anchoring on it is rejected as stale AND forfeits the computor's deposit.
+// Finds the newest tick at or below `fromTick` that carries an anchor. Empty ticks carry none at
+// all, and a solution anchored on one is rejected as stale WITH the computor's deposit forfeited, so
+// the walk-back is mandatory rather than an optimisation. It runs on a single socket because every
+// empty tick costs a receive timeout.
 class AntAnchorWorker : public AsyncWorker
 {
 public:
-    AntAnchorWorker(Function &callback, string ip, unsigned int tick)
-        : AsyncWorker(callback), ip(ip), tick(tick) {}
+    AntAnchorWorker(Function &callback, string ip, unsigned int fromTick, unsigned int maxWalkBack)
+        : AsyncWorker(callback), ip(ip), fromTick(fromTick), maxWalkBack(maxWalkBack) {}
 
     ~AntAnchorWorker() {}
 
@@ -390,15 +392,17 @@ public:
         {
             return;
         }
-        isOk = sock.getAnchorForTick(tick, digest, isEmpty);
+        result = sock.resolveAnchor(fromTick, maxWalkBack, resolvedTick, digest);
         sock.close();
     }
 
     void OnOK() override
     {
         HandleScope scope(Env());
-        if (!isOk)
+        if (result != 1)
         {
+            // -1 the node stopped answering, 0 nothing anchored in the window. Both mean "no anchor
+            // yet"; the caller retries on its next sync rather than mining without one.
             Callback().Call({Env().Null()});
             return;
         }
@@ -408,18 +412,18 @@ public:
         byteToHex(digest, digestHex, 32);
 
         Object obj = Object::New(Env());
-        obj.Set("tick", Number::New(Env(), tick));
+        obj.Set("tick", Number::New(Env(), resolvedTick));
         obj.Set("digest", String::New(Env(), digestHex));
-        obj.Set("isEmpty", Boolean::New(Env(), isEmpty));
         Callback().Call({obj});
     }
 
 private:
     string ip;
-    unsigned int tick;
+    unsigned int fromTick;
+    unsigned int maxWalkBack;
+    unsigned int resolvedTick = 0;
     unsigned char digest[32];
-    bool isEmpty = true;
-    bool isOk = false;
+    int result = -1;
 };
 
 class VerifySolutionWorker : public AsyncWorker
@@ -665,12 +669,13 @@ Napi::Value getAntEpochContext(const Napi::CallbackInfo &info)
     return info.Env().Undefined();
 }
 
-Napi::Value getAnchorForTick(const Napi::CallbackInfo &info)
+Napi::Value resolveAntAnchor(const Napi::CallbackInfo &info)
 {
     string ip = info[0].As<Napi::String>().Utf8Value();
-    unsigned int tick = info[1].As<Napi::Number>().Uint32Value();
-    Function cb = info[2].As<Function>();
-    AntAnchorWorker *wk = new AntAnchorWorker(cb, ip, tick);
+    unsigned int fromTick = info[1].As<Napi::Number>().Uint32Value();
+    unsigned int maxWalkBack = info[2].As<Napi::Number>().Uint32Value();
+    Function cb = info[3].As<Function>();
+    AntAnchorWorker *wk = new AntAnchorWorker(cb, ip, fromTick, maxWalkBack);
     wk->Queue();
     return info.Env().Undefined();
 }
@@ -755,8 +760,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     exports.Set(Napi::String::New(env, "getAntEpochContext"),
                 Napi::Function::New(env, getAntEpochContext));
 
-    exports.Set(Napi::String::New(env, "getAnchorForTick"),
-                Napi::Function::New(env, getAnchorForTick));
+    exports.Set(Napi::String::New(env, "resolveAntAnchor"),
+                Napi::Function::New(env, resolveAntAnchor));
 
     exports.Set(Napi::String::New(env, "prepareAntSolutionData"),
                 Napi::Function::New(env, prepareAntSolutionData));

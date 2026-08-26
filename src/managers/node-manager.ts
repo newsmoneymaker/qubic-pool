@@ -22,11 +22,12 @@ import { QubicHelper } from "@qubic-lib/qubic-ts-library/dist/qubicHelper";
 import crypto from "@qubic-lib/qubic-ts-library";
 import { QubicDefinitions } from "@qubic-lib/qubic-ts-library/dist/QubicDefinitions";
 import {
+    ANT_ROOT_PARENT_SCORE,
     BPP9000_ALGO,
     BPP9000_MAX_SCORE,
     isCanonicalAntNonce,
 } from "../utils/bpp9000";
-import AntJobManager, { ANT_ROOT_PARENT_SCORE } from "./ant-job-manager";
+import AntJobManager from "./ant-job-manager";
 import { ComputorIdManager } from "./computor-id-manger";
 
 interface Addon {
@@ -57,12 +58,11 @@ interface Addon {
         ip: string,
         cb: (context: AntEpochContext | null) => void
     ) => void;
-    getAnchorForTick: (
+    resolveAntAnchor: (
         ip: string,
-        tick: number,
-        cb: (
-            anchor: { tick: number; digest: string; isEmpty: boolean } | null
-        ) => void
+        fromTick: number,
+        maxWalkBack: number,
+        cb: (anchor: { tick: number; digest: string } | null) => void
     ) => void;
     prepareAntSolutionData: (
         nonceHex: string,
@@ -103,7 +103,9 @@ const RawAntSolutionSize = 152;
 // How much older than the current tick an anchor is allowed to get before it is rotated. Far inside
 // the node's freshnessWindow (15000), so in-flight walks never expire mid-search.
 const ANCHOR_MAX_AGE_TICKS = 300;
-// How far back to walk looking for a non-empty tick before giving up this round.
+// How far back to walk looking for a non-empty tick before giving up this round. The walk runs
+// node-side on one socket, so this is bounded by how long an empty stretch we tolerate, not by
+// round-trip cost.
 const ANCHOR_SEARCH_DEPTH = 50;
 // Read from the addon rather than duplicated here: the scorer already enforces these, and a second
 // copy in TS would silently drift on the next task rotation.
@@ -942,34 +944,26 @@ namespace NodeManager {
         if (!ip) return false;
 
         // Start one behind the tip: the current tick has no committed TickData yet.
-        for (let i = 1; i <= ANCHOR_SEARCH_DEPTH; i++) {
-            const tick = tip - i;
-            if (tick <= 0) break;
+        const anchor = await new Promise<{
+            tick: number;
+            digest: string;
+        } | null>((resolve) => {
+            addon.resolveAntAnchor(ip, tip - 1, ANCHOR_SEARCH_DEPTH, resolve);
+        });
 
-            const anchor = await new Promise<{
-                tick: number;
-                digest: string;
-                isEmpty: boolean;
-            } | null>((resolve) => {
-                addon.getAnchorForTick(ip, tick, resolve);
-            });
-
-            if (!anchor) return false;
-            if (anchor.isEmpty) continue;
-
-            if (currentAnchor?.tick !== anchor.tick) {
-                currentAnchor = { tick: anchor.tick, digest: anchor.digest };
-                LOG("node", `anchor tick ${anchor.tick} digest=${anchor.digest}`);
-                return true;
-            }
-            return true;
+        if (!anchor) {
+            LOG(
+                "warning",
+                `no anchored tick in the ${ANCHOR_SEARCH_DEPTH} ticks below ${tip}`
+            );
+            return false;
         }
 
-        LOG(
-            "warning",
-            `no non-empty tick found in the last ${ANCHOR_SEARCH_DEPTH} ticks below ${tip}`
-        );
-        return false;
+        if (currentAnchor?.tick !== anchor.tick) {
+            currentAnchor = { tick: anchor.tick, digest: anchor.digest };
+            LOG("node", `anchor tick ${anchor.tick} digest=${anchor.digest}`);
+        }
+        return true;
     }
 
     export async function syncMiningSeed() {

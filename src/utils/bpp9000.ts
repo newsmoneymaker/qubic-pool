@@ -9,6 +9,11 @@ export const ANT_SOLUTION_INPUT_TYPE = 12;
 export const ANT_ROOT_TICK = 0;
 export const ANT_ROOT_INDEX_IN_TICK = 0xffffffff;
 
+// The root's recorded score is the worst possible value, so any child beats it and the threshold is
+// the only score gate at depth 1. Lives here rather than beside the job manager so node-manager can
+// read it without the two importing each other.
+export const ANT_ROOT_PARENT_SCORE = 0xffffffff;
+
 // Ant-colony canonical nonce: algo = 01, L = nonce[1] in [1, 10], K = nonce[2] in [0, 100].
 // The standalone rule pinned K to 0; the ant walk restores it as the explore-step count, so a nonce
 // the old regex rejected is now valid. The node returns no score at all for a non-canonical nonce
