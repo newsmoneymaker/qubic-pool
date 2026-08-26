@@ -4,7 +4,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const bindings = require("bindings");
 const { QubicHelper } = require("@qubic-lib/qubic-ts-library/dist/qubicHelper");
+const net = require("node:net");
 const { isCanonicalAntNonce } = require("../ts-build/utils/bpp9000");
+const QatumServer = require("../ts-build/qatum/qatum-server").default;
+const QatumEvents = require("../ts-build/qatum/qatum-events").default;
 const Explorer = require("../ts-build/utils/explorer").default;
 const NodeManager = require("../ts-build/managers/node-manager").default;
 const { ComputorIdManager } = require("../ts-build/managers/computor-id-manger");
@@ -224,6 +227,57 @@ test("difficulty and identity balancing use lower-is-better errors", () => {
 
     ComputorIdManager.removeComputorId(best);
     ComputorIdManager.removeComputorId(worst);
+});
+
+// The clean break, end to end on a real socket: a v1 client cannot build a solution the network
+// accepts, so the server has to turn it away rather than hand it work it will waste CPU on. The
+// version gate runs before any computor lookup, so this needs no node and no configured ids.
+test("a v1 client is refused at subscribe", async () => {
+    const port = 34567;
+    await QatumServer.createServer(port);
+
+    const subscribe = (packet) =>
+        new Promise((resolve, reject) => {
+            const socket = net.connect(port, "127.0.0.1", () => {
+                socket.write(JSON.stringify(packet) + QatumEvents.DELIMITER);
+            });
+            socket.setEncoding("utf-8");
+            let buffer = "";
+            socket.on("data", (chunk) => {
+                buffer += chunk;
+                const at = buffer.indexOf(QatumEvents.DELIMITER);
+                if (at === -1) return;
+                socket.destroy();
+                resolve(JSON.parse(buffer.slice(0, at)));
+            });
+            socket.on("error", reject);
+            setTimeout(() => {
+                socket.destroy();
+                reject(new Error("no subscribe response"));
+            }, 5000);
+        });
+
+    const wallet = "A".repeat(60);
+
+    const v1 = await subscribe({
+        id: QatumEvents.eventsId.SUBSCRIBE,
+        wallet,
+        worker: "legacy",
+    });
+    assert.equal(v1.id, QatumEvents.eventsId.SUBSCRIBE);
+    assert.equal(v1.result, false);
+    assert.match(v1.error, /qatum v2 required/);
+
+    // A v2 client gets past the gate. It still fails here for want of a computor id, which is the
+    // next check - what matters is that the version is no longer what stops it.
+    const v2 = await subscribe({
+        id: QatumEvents.eventsId.SUBSCRIBE,
+        wallet,
+        worker: "current",
+        protocolVersion: QatumEvents.PROTOCOL_VERSION,
+    });
+    assert.equal(v2.result, false);
+    assert.equal(v2.error, "No computor id available");
 });
 
 test("verification refuses a missing BPP9000 task before starting", () => {

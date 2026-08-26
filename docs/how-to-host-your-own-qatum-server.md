@@ -99,6 +99,17 @@ refuses to hand out work rather than mine into a void if any of them is wrong, a
    `SECRET_SEED`'s identity signs the broadcast and needs enough QU to clear the node's message
    dissemination threshold, but it never funds a deposit.
 
+Before starting the pool, check a node answers the ant queries and scores the task you hold:
+
+```
+node ts-build/test/probe-node.js          # uses NODE_IPS
+node ts-build/test/probe-node.js 1.2.3.4  # or a specific node
+```
+
+It prints the epoch threshold and freshness window, whether the node's canonical task hashes match
+`data/bpp9000.task`, and whether an anchor can be resolved — the three things that have to hold
+before a solution is worth mining.
+
 Miners must speak Qatum protocol v2 (see `how-to-interact-with-qatum.md`). Older clients are refused:
 the network drops the solutions they can build, so there is nothing for them to mine.
 
