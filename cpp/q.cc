@@ -119,6 +119,10 @@ bool loadBpp9000Task(const string &path, string &error)
 
 void VerifySolutionThread(SolutionQueue *solutionQueue, ScoreFunctionType *score, unsigned long long threadId)
 {
+    // The evolved child network of the last scored solution. Phase 1 discards it; phase 2 keeps it
+    // as the local tree node so a child can branch from it without refetching.
+    score_engine::ScoreBpp9000T::ANN antChildAnnScratch;
+
     score->initMemory();
     if (!score->loadTask(bpp9000Topology, bpp9000Data))
     {
@@ -141,16 +145,37 @@ void VerifySolutionThread(SolutionQueue *solutionQueue, ScoreFunctionType *score
             m256i computorPublicKey;
             m256i nonce256;
             m256i seed256;
+            m256i anchorDigest256;
             string md5Hash = solution.md5Hash;
             hexToByte(solution.nonce, nonce256.m256i_u8, 32);
             hexToByte(solution.miningSeed, seed256.m256i_u8, 32);
+            hexToByte(solution.anchorDigest, anchorDigest256.m256i_u8, 32);
             getPublicKeyFromIdentity((const unsigned char *)solution.computorId, (unsigned char *)&computorPublicKey);
             score_engine::AlgoType selectedAlgo = score_engine::getAlgoType(nonce256.m256i_u8);
             unsigned int resultScore = score_engine::INVALID_SCORE_VALUE;
-            if (score_engine::isCanonicalBpp9000Nonce(nonce256.m256i_u8))
+            // Ant colony: the canonical rule frees nonce[2] (K) to [0, 100], unlike the standalone
+            // rule which pins it to 0. Reject here rather than let the scorer return INVALID.
+            if (score_engine::ScoreEngineT::isCanonicalAntNonce(nonce256.m256i_u8))
             {
+                // The random2 pool is still seeded from the epoch spectrum digest - unchanged.
                 score->initMiningData(seed256);
-                resultScore = (*score)(0, computorPublicKey, seed256, nonce256);
+
+                // Phase 1 mines depth-1 children only, so the parent is always the identity's
+                // virtual root and nullptr tells the scorer to derive it. Phase 2 passes the
+                // fetched/remembered parent ANN here instead.
+                const score_engine::ScoreBpp9000T::ANN *parentAnn = nullptr;
+                if (solution.parentTick != ANT_ROOT_TICK ||
+                    solution.parentSolutionIndexInTick != ANT_ROOT_INDEX_IN_TICK)
+                {
+                    // A non-root parent needs its ANN, which phase 1 never carries. Refuse rather
+                    // than score against the wrong parent and forfeit the computor's deposit.
+                    log("error", "ant solution names a non-root parent; parent ANN not available");
+                }
+                else
+                {
+                    resultScore = score->computeAntChildScore(
+                        0, parentAnn, computorPublicKey, nonce256, anchorDigest256, antChildAnnScratch);
+                }
             }
             tsfn.BlockingCall([resultScore, md5Hash, selectedAlgo](Napi::Env env, Napi::Function jsCallback)
                               {
@@ -290,6 +315,111 @@ private:
     std::string seedHex;
     unsigned int tick;
     std::string ip;
+};
+
+// Reads the per-epoch ant parameters. Public query, so any node answers it.
+class AntEpochContextWorker : public AsyncWorker
+{
+public:
+    AntEpochContextWorker(Function &callback, string ip)
+        : AsyncWorker(callback), ip(ip) {}
+
+    ~AntEpochContextWorker() {}
+
+    void Execute() override
+    {
+        memset(&context, 0, sizeof(context));
+        Socket sock;
+        if (sock.connect(ip.c_str(), PORT) == -1)
+        {
+            return;
+        }
+        isOk = sock.getAntEpochContext(context);
+        sock.close();
+    }
+
+    void OnOK() override
+    {
+        HandleScope scope(Env());
+        if (!isOk)
+        {
+            Callback().Call({Env().Null()});
+            return;
+        }
+
+        char spectrumHex[65], topologyHex[65], dataHex[65];
+        spectrumHex[64] = topologyHex[64] = dataHex[64] = '\0';
+        byteToHex(context.spectrumDigest, spectrumHex, 32);
+        byteToHex(context.topologyHash, topologyHex, 32);
+        byteToHex(context.dataHash, dataHex, 32);
+
+        Object obj = Object::New(Env());
+        obj.Set("spectrumDigest", String::New(Env(), spectrumHex));
+        obj.Set("topologyHash", String::New(Env(), topologyHex));
+        obj.Set("dataHash", String::New(Env(), dataHex));
+        obj.Set("threshold", Number::New(Env(), context.threshold));
+        obj.Set("freshnessWindow", Number::New(Env(), context.freshnessWindow));
+        obj.Set("solutionCount", Number::New(Env(), context.solutionCount));
+        obj.Set("freeAnnSlotsCount", Number::New(Env(), context.freeAnnSlotsCount));
+        obj.Set("maxChildrenPerParent", Number::New(Env(), context.maxChildrenPerParent));
+        obj.Set("epoch", Number::New(Env(), context.epoch));
+        Callback().Call({obj});
+    }
+
+private:
+    string ip;
+    RespondAntEpochContext context;
+    bool isOk = false;
+};
+
+// Resolves one tick's anchor digest. An empty tick carries no anchor at all, so `isEmpty` true means
+// "pick another tick" - anchoring on it is rejected as stale AND forfeits the computor's deposit.
+class AntAnchorWorker : public AsyncWorker
+{
+public:
+    AntAnchorWorker(Function &callback, string ip, unsigned int tick)
+        : AsyncWorker(callback), ip(ip), tick(tick) {}
+
+    ~AntAnchorWorker() {}
+
+    void Execute() override
+    {
+        memset(digest, 0, sizeof(digest));
+        Socket sock;
+        if (sock.connect(ip.c_str(), PORT) == -1)
+        {
+            return;
+        }
+        isOk = sock.getAnchorForTick(tick, digest, isEmpty);
+        sock.close();
+    }
+
+    void OnOK() override
+    {
+        HandleScope scope(Env());
+        if (!isOk)
+        {
+            Callback().Call({Env().Null()});
+            return;
+        }
+
+        char digestHex[65];
+        digestHex[64] = '\0';
+        byteToHex(digest, digestHex, 32);
+
+        Object obj = Object::New(Env());
+        obj.Set("tick", Number::New(Env(), tick));
+        obj.Set("digest", String::New(Env(), digestHex));
+        obj.Set("isEmpty", Boolean::New(Env(), isEmpty));
+        Callback().Call({obj});
+    }
+
+private:
+    string ip;
+    unsigned int tick;
+    unsigned char digest[32];
+    bool isEmpty = true;
+    bool isOk = false;
 };
 
 class VerifySolutionWorker : public AsyncWorker
@@ -479,14 +609,24 @@ Napi::Buffer<unsigned char> prepareSolutionData(const Napi::CallbackInfo &info)
 
 Napi::Value pushSolutionToVerifyQueue(const Napi::CallbackInfo &info)
 {
-    // string seed = info[0].As<Napi::String>().Utf8Value();
-    // cout << seed.c_str() << endl;
     string seed = info[0].As<Napi::String>().Utf8Value();
     string nonce = info[1].As<Napi::String>().Utf8Value();
     string computorId = info[2].As<Napi::String>().Utf8Value();
     string md5Hash = info[3].As<Napi::String>().Utf8Value();
+    string anchorDigest = info[4].As<Napi::String>().Utf8Value();
+    unsigned int anchorTick = info[5].As<Napi::Number>().Uint32Value();
+    unsigned int parentTick = info[6].As<Napi::Number>().Uint32Value();
+    unsigned int parentSolutionIndexInTick = info[7].As<Napi::Number>().Uint32Value();
 
-    solutionQueue->addSolution(Solution(seed.c_str(), nonce.c_str(), computorId.c_str(), md5Hash));
+    if (seed.length() != 64 || nonce.length() != 64 || computorId.length() != 60 || anchorDigest.length() != 64)
+    {
+        Napi::Error::New(info.Env(), "Invalid solution data length").ThrowAsJavaScriptException();
+        return info.Env().Undefined();
+    }
+
+    solutionQueue->addSolution(Solution(seed.c_str(), nonce.c_str(), computorId.c_str(), md5Hash,
+                                        anchorDigest.c_str(), anchorTick, parentTick,
+                                        parentSolutionIndexInTick));
 
     return info.Env().Undefined();
 }
@@ -499,6 +639,73 @@ Napi::Value checkScore(const Napi::CallbackInfo &info)
         static_cast<score_engine::AlgoType>(info[2].As<Napi::Number>().Int32Value());
 
     return Napi::Boolean::New(info.Env(), ScoreFunctionType::isValidScore(score, algo) && ScoreFunctionType::isGoodScore(score, threshold, algo));
+}
+
+// The task hashes this build is pinned to. Exposed so the TS side compares the node's canonical
+// hashes against the same constants the scorer enforces, instead of keeping a second copy that drifts.
+Napi::Object getBpp9000TaskHashes(const Napi::CallbackInfo &info)
+{
+    char topologyHex[65], dataHex[65];
+    topologyHex[64] = dataHex[64] = '\0';
+    byteToHex(BPP9000_TOPOLOGY_HASH, topologyHex, 32);
+    byteToHex(BPP9000_DATA_HASH, dataHex, 32);
+
+    Object obj = Object::New(info.Env());
+    obj.Set("topologyHash", String::New(info.Env(), topologyHex));
+    obj.Set("dataHash", String::New(info.Env(), dataHex));
+    return obj;
+}
+
+Napi::Value getAntEpochContext(const Napi::CallbackInfo &info)
+{
+    string ip = info[0].As<Napi::String>().Utf8Value();
+    Function cb = info[1].As<Function>();
+    AntEpochContextWorker *wk = new AntEpochContextWorker(cb, ip);
+    wk->Queue();
+    return info.Env().Undefined();
+}
+
+Napi::Value getAnchorForTick(const Napi::CallbackInfo &info)
+{
+    string ip = info[0].As<Napi::String>().Utf8Value();
+    unsigned int tick = info[1].As<Napi::Number>().Uint32Value();
+    Function cb = info[2].As<Function>();
+    AntAnchorWorker *wk = new AntAnchorWorker(cb, ip, tick);
+    wk->Queue();
+    return info.Env().Undefined();
+}
+
+// Builds the stage-1 BroadcastMessage that hands an ant solution to the computor that owns the tree.
+// The returned buffer still needs the 64-byte signature appended (signRawSolutionData), exactly like
+// prepareSolutionData.
+Napi::Buffer<unsigned char> prepareAntSolutionData(const Napi::CallbackInfo &info)
+{
+    string nonceHex = info[0].As<Napi::String>().Utf8Value();
+    string computorId = info[1].As<Napi::String>().Utf8Value();
+    string secretSeed = info[2].As<Napi::String>().Utf8Value();
+    string myIndentity = info[3].As<Napi::String>().Utf8Value();
+    unsigned int parentTick = info[4].As<Napi::Number>().Uint32Value();
+    unsigned int parentSolutionIndexInTick = info[5].As<Napi::Number>().Uint32Value();
+    unsigned int anchorTick = info[6].As<Napi::Number>().Uint32Value();
+    unsigned int claimedScore = info[7].As<Napi::Number>().Uint32Value();
+
+    if (nonceHex.length() != 64 || computorId.length() != 60 || secretSeed.length() != 55 || myIndentity.length() != 60)
+    {
+        Napi::Error::New(info.Env(), "Invalid input data length").ThrowAsJavaScriptException();
+        return Napi::Buffer<unsigned char>::New(info.Env(), 0);
+    }
+
+    __m256i computorPublicKey;
+    unsigned char nonce[32];
+    hexToByte(nonceHex.c_str(), nonce, 32);
+    getPublicKeyFromIdentity((const unsigned char *)computorId.c_str(), (unsigned char *)&computorPublicKey);
+
+    unsigned char solutionRaw[sizeof(RawAntSolution)];
+    prepareAntSolutionDataNative(computorPublicKey, nonce, parentTick, parentSolutionIndexInTick,
+                                 anchorTick, claimedScore, secretSeed.c_str(), myIndentity.c_str(),
+                                 solutionRaw);
+
+    return Napi::Buffer<unsigned char>::Copy(info.Env(), solutionRaw, sizeof(RawAntSolution));
 }
 
 Napi::Value pay(const Napi::CallbackInfo &info)
@@ -541,6 +748,18 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
 
     exports.Set(Napi::String::New(env, "checkScore"),
                 Napi::Function::New(env, checkScore));
+
+    exports.Set(Napi::String::New(env, "getBpp9000TaskHashes"),
+                Napi::Function::New(env, getBpp9000TaskHashes));
+
+    exports.Set(Napi::String::New(env, "getAntEpochContext"),
+                Napi::Function::New(env, getAntEpochContext));
+
+    exports.Set(Napi::String::New(env, "getAnchorForTick"),
+                Napi::Function::New(env, getAnchorForTick));
+
+    exports.Set(Napi::String::New(env, "prepareAntSolutionData"),
+                Napi::Function::New(env, prepareAntSolutionData));
 
     exports.Set(Napi::String::New(env, "pay"),
                 Napi::Function::New(env, pay));

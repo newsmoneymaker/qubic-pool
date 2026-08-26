@@ -23,9 +23,21 @@
 #include "logger.hpp"
 #define ZERO _mm256_setzero_si256()
 #define MESSAGE_TYPE_SOLUTION 0
+// Ant colony: a pool miner hands its computor a solution inside a BroadcastMessage whose decrypted
+// gammingKey[0] selects this message type.
+#define MESSAGE_TYPE_ANT_SOLUTION 3
 #define REQUEST_SYSTEM_INFO 46
 #define RESPOND_SYSTEM_INFO 47
 #define BROADCAST_TRANSACTION 24
+#define BROADCAST_FUTURE_TICK_DATA 8
+#define REQUEST_TICK_DATA 16
+#define END_RESPONSE 35
+#define REQUEST_ANT_IDENTITY_TREE 72
+#define RESPOND_ANT_IDENTITY_TREE 73
+#define REQUEST_ANT_PARENT_ANN 74
+#define RESPOND_ANT_PARENT_ANN 75
+#define REQUEST_ANT_EPOCH_CONTEXT 76
+#define RESPOND_ANT_EPOCH_CONTEXT 77
 #define SIGNATURE_SIZE 64
 #define PORT 21841
 
@@ -58,6 +70,115 @@ struct BurnQubic_output
 {
     long long amount;
 };
+
+// ---------------------------------------------------------------------------------------------
+// Ant colony wire structs. Byte-for-byte copies of core src/network_messages/ant_colony_message.h
+// (equivalently upstream Qiner src/network.h); the static_asserts ARE the wire contract.
+// ---------------------------------------------------------------------------------------------
+
+// (0, 0xFFFFFFFF) names the per-identity virtual root: a depth-1 child.
+static constexpr unsigned int ANT_ROOT_TICK = 0U;
+static constexpr unsigned int ANT_ROOT_INDEX_IN_TICK = 0xFFFFFFFFU;
+
+struct AntSolutionBroadcastPayload
+{
+    unsigned int parentTick; // ABSOLUTE
+    unsigned int parentSolutionIndexInTick;
+    unsigned int anchorTick; // ABSOLUTE
+    unsigned int claimedScore;
+    unsigned char nonce[32];
+};
+static_assert(sizeof(AntSolutionBroadcastPayload) == 48, "AntSolutionBroadcastPayload unexpected size");
+
+#pragma pack(push, 1)
+struct RespondAntEpochContext
+{
+    unsigned char spectrumDigest[32]; // epoch-start spectrum digest; seeds every root
+    unsigned char topologyHash[32];   // canonical task topology-block hash
+    unsigned char dataHash[32];       // canonical task data-block hash
+    unsigned int threshold;           // per-epoch accept bound
+    unsigned int freshnessWindow;     // publish within this many ticks of the anchor
+    unsigned int solutionCount;
+    unsigned int freeAnnSlotsCount;
+    unsigned int maxChildrenPerParent; // 0 = unbounded
+    unsigned short epoch;
+    unsigned short padding;
+
+    static constexpr unsigned char type()
+    {
+        return RESPOND_ANT_EPOCH_CONTEXT;
+    }
+};
+#pragma pack(pop)
+static_assert(sizeof(RespondAntEpochContext) == 120, "RespondAntEpochContext unexpected size");
+
+struct RequestedTickData
+{
+    unsigned int tick;
+};
+static_assert(sizeof(RequestedTickData) == 4, "RequestedTickData unexpected size");
+
+// --- Operator-signed read queries. Wired for phase 2 (tree walking); the structs live here now so
+// --- the addon and the node agree on sizes from day one.
+struct RequestAntIdentityTree
+{
+    unsigned char pubkey[32];
+    unsigned int fromIndex;
+    unsigned int padding;
+};
+static_assert(sizeof(RequestAntIdentityTree) == 40, "RequestAntIdentityTree unexpected size");
+
+struct RespondAntIdentityTreeHeader
+{
+    unsigned int count;
+    unsigned int itemSize;
+    unsigned int nextIndex;
+
+    static constexpr unsigned char type()
+    {
+        return RESPOND_ANT_IDENTITY_TREE;
+    }
+};
+static_assert(sizeof(RespondAntIdentityTreeHeader) == 12, "RespondAntIdentityTreeHeader unexpected size");
+
+struct AntIdentityTreeNode
+{
+    unsigned int selfTick;
+    unsigned int selfSolutionIndexInTick;
+    unsigned int parentTick;
+    unsigned int parentSolutionIndexInTick;
+    unsigned int score;
+    unsigned int childCount;
+    unsigned int anchorTick;
+    unsigned int depth;
+};
+static_assert(sizeof(AntIdentityTreeNode) == 32, "AntIdentityTreeNode unexpected size");
+
+struct RequestAntParentAnn
+{
+    unsigned int parentRefTick;
+    unsigned int parentRefSolutionIndexInTick;
+};
+static_assert(sizeof(RequestAntParentAnn) == 8, "RequestAntParentAnn unexpected size");
+
+static constexpr unsigned char ANT_PARENT_ANN_STATUS_OK = 0;
+static constexpr unsigned char ANT_PARENT_ANN_STATUS_NOT_FOUND = 1;
+static constexpr unsigned char ANT_PARENT_ANN_STATUS_IS_ROOT = 2;
+
+struct RespondAntParentAnnHeader
+{
+    unsigned int parentRefTick;
+    unsigned int parentRefSolutionIndexInTick;
+    unsigned int annSizeBytes;
+    unsigned char status;
+    unsigned char padding[3];
+
+    static constexpr unsigned char type()
+    {
+        return RESPOND_ANT_PARENT_ANN;
+    }
+};
+static_assert(sizeof(RespondAntParentAnnHeader) == 16, "RespondAntParentAnnHeader unexpected size");
 
 struct RequestResponseHeader
 {
@@ -650,6 +771,127 @@ struct Socket
         }
         return result;
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Ant colony reads
+    // ---------------------------------------------------------------------------------------
+
+    // REQUEST_ANT_EPOCH_CONTEXT (76) -> RESPOND_ANT_EPOCH_CONTEXT (77). Public, unsigned.
+    // Returns false and leaves `out` zeroed when the node does not answer.
+    bool getAntEpochContext(RespondAntEpochContext &out)
+    {
+        memset(&out, 0, sizeof(out));
+
+        struct
+        {
+            RequestResponseHeader header;
+        } packet;
+        packet.header.checkAndSetSize(sizeof(packet));
+        packet.header.randomizeDejavu();
+        packet.header.setType(REQUEST_ANT_EPOCH_CONTEXT);
+
+        if (!sendData((uint8_t *)&packet, packet.header.size()))
+        {
+            return false;
+        }
+
+        std::vector<uint8_t> buffer;
+        if (!receiveDataAll(buffer))
+        {
+            return false;
+        }
+
+        uint8_t *data = buffer.data();
+        int recvByte = (int)buffer.size();
+        int ptr = 0;
+        while (ptr + (int)sizeof(RequestResponseHeader) <= recvByte)
+        {
+            auto header = (RequestResponseHeader *)(data + ptr);
+            if (header->size() < sizeof(RequestResponseHeader) || ptr + (int)header->size() > recvByte)
+            {
+                break;
+            }
+            if (header->type() == RESPOND_ANT_EPOCH_CONTEXT &&
+                header->size() == sizeof(RequestResponseHeader) + sizeof(RespondAntEpochContext))
+            {
+                memcpy(&out, data + ptr + sizeof(RequestResponseHeader), sizeof(RespondAntEpochContext));
+                return true;
+            }
+            ptr += header->size();
+        }
+        return false;
+    }
+
+    // The anchor a child's mutation walk is bound to:
+    //     anchorDigest = K12(uint32 tick || K12(TickData))
+    // matching core's computeAntAnchorDigest(). K12 runs over the raw response payload rather than a
+    // re-declared TickData: the wire payload IS the struct bytes, so the digest is identical without
+    // dragging MAX_NUMBER_OF_CONTRACTS / NUMBER_OF_TRANSACTIONS_PER_TICK into this file.
+    //
+    // An empty tick stores no TickData and therefore carries NO anchor - the node answers
+    // END_RESPONSE. Anchoring on one is rejected as RejectStale with the deposit forfeited, so
+    // `isEmpty` true must be treated as "pick another tick", never as a soft failure.
+    // Returns false only when the node did not answer at all.
+    bool getAnchorForTick(unsigned int tick, unsigned char anchorDigest[32], bool &isEmpty)
+    {
+        memset(anchorDigest, 0, 32);
+        isEmpty = true;
+
+        struct
+        {
+            RequestResponseHeader header;
+            RequestedTickData payload;
+        } packet;
+        packet.header.checkAndSetSize(sizeof(packet));
+        packet.header.randomizeDejavu();
+        packet.header.setType(REQUEST_TICK_DATA);
+        packet.payload.tick = tick;
+
+        if (!sendData((uint8_t *)&packet, packet.header.size()))
+        {
+            return false;
+        }
+
+        std::vector<uint8_t> buffer;
+        if (!receiveDataAll(buffer))
+        {
+            return false;
+        }
+
+        uint8_t *data = buffer.data();
+        int recvByte = (int)buffer.size();
+        int ptr = 0;
+        while (ptr + (int)sizeof(RequestResponseHeader) <= recvByte)
+        {
+            auto header = (RequestResponseHeader *)(data + ptr);
+            if (header->size() < sizeof(RequestResponseHeader) || ptr + (int)header->size() > recvByte)
+            {
+                break;
+            }
+            if (header->type() == BROADCAST_FUTURE_TICK_DATA)
+            {
+                const unsigned int payloadSize = header->size() - (unsigned int)sizeof(RequestResponseHeader);
+                if (payloadSize == 0)
+                {
+                    break;
+                }
+                unsigned char anchorTxDigest[32];
+                KangarooTwelve(data + ptr + sizeof(RequestResponseHeader), payloadSize, anchorTxDigest, 32);
+
+                unsigned char preimage[sizeof(unsigned int) + 32];
+                memcpy(preimage, &tick, sizeof(tick));
+                memcpy(preimage + sizeof(tick), anchorTxDigest, 32);
+                KangarooTwelve(preimage, sizeof(preimage), anchorDigest, 32);
+
+                isEmpty = false;
+                return true;
+            }
+            ptr += header->size();
+        }
+
+        // END_RESPONSE with no tick data: the tick is empty. The query itself succeeded.
+        return true;
+    }
 };
 
 // 172 bytes
@@ -713,6 +955,94 @@ bool prepareSolutionDataNative(__m256i &computorPublicKey, unsigned char *nonce,
     for (unsigned int i = 0; i < sizeof(packet.solutionScore); i++)
     {
         ((unsigned char *)&packet.solutionScore)[i] = ((unsigned char *)&score)[i] ^ gamma[i + 64];
+    }
+
+    memcpy(solution, &packet, sizeof(packet));
+
+    return true;
+}
+
+// 220 bytes: header + BroadcastMessage envelope + the 48-byte ant payload. The 64-byte signature is
+// appended by the caller (signRawSolutionData), exactly as for RawSolution.
+struct RawAntSolution
+{
+    RequestResponseHeader header;
+    BroadcastMessage message;
+    AntSolutionBroadcastPayload payload;
+};
+static_assert(sizeof(RawAntSolution) == sizeof(RequestResponseHeader) + sizeof(BroadcastMessage) + 48,
+              "RawAntSolution must have no padding");
+
+// Stage 1 of an ant submission: hand the solution to the computor that owns the tree. The computor's
+// node validates it, then publishes the on-chain transaction and funds the 1,000,000 QU deposit
+// itself - this side never builds or signs that transaction.
+//
+// Identical to prepareSolutionDataNative except for two things: the gamming nonce is rerolled until
+// gammingKey[0] == MESSAGE_TYPE_ANT_SOLUTION (the node switches on that byte), and the encrypted
+// payload is the 48-byte AntSolutionBroadcastPayload.
+//
+// `indentity` is the pool's own signing identity and must hold at least
+// MESSAGE_DISSEMINATION_THRESHOLD QU, or a non-computor node drops the broadcast unread.
+bool prepareAntSolutionDataNative(
+    __m256i &computorPublicKey,
+    const unsigned char *nonce,
+    unsigned int parentTick,
+    unsigned int parentSolutionIndexInTick,
+    unsigned int anchorTick,
+    unsigned int claimedScore,
+    const char *secretSeed,
+    const char *indentity,
+    unsigned char *solution)
+{
+    RawAntSolution packet;
+
+    packet.header.checkAndSetSize(sizeof(packet) + SIGNATURE_SIZE);
+    packet.header.setDejavu(0);
+    packet.header.setType(BroadcastMessage::type);
+
+    uint8_t signingPublicKey[32] = {0};
+    uint8_t privateKey[32] = {0};
+    uint8_t subseed[32] = {0};
+
+    getSubseedFromSeed((uint8_t *)secretSeed, subseed);
+    getPrivateKeyFromSubSeed(subseed, privateKey);
+    getPublicKeyFromIdentity((const unsigned char *)indentity, signingPublicKey);
+
+    memcpy(packet.message.sourcePublicKey, signingPublicKey, sizeof(packet.message.sourcePublicKey));
+    memcpy(packet.message.destinationPublicKey, &computorPublicKey, sizeof(packet.message.destinationPublicKey));
+
+    unsigned char sharedKeyAndGammingNonce[64];
+    memset(sharedKeyAndGammingNonce, 0, 32);
+
+    // Signing with the computor's own seed makes the node treat the message as encrypted.
+    if (memcmp(&computorPublicKey, signingPublicKey, 32) == 0)
+    {
+        getSharedKey(privateKey, (const unsigned char *)&computorPublicKey, sharedKeyAndGammingNonce);
+    }
+
+    unsigned char gammingKey[32];
+    do
+    {
+        _rdrand64_step((unsigned long long *)&packet.message.gammingNonce[0]);
+        _rdrand64_step((unsigned long long *)&packet.message.gammingNonce[8]);
+        _rdrand64_step((unsigned long long *)&packet.message.gammingNonce[16]);
+        _rdrand64_step((unsigned long long *)&packet.message.gammingNonce[24]);
+        memcpy(&sharedKeyAndGammingNonce[32], packet.message.gammingNonce, 32);
+        KangarooTwelve64To32(sharedKeyAndGammingNonce, gammingKey);
+    } while (gammingKey[0] != MESSAGE_TYPE_ANT_SOLUTION);
+
+    AntSolutionBroadcastPayload plain;
+    plain.parentTick = parentTick;
+    plain.parentSolutionIndexInTick = parentSolutionIndexInTick;
+    plain.anchorTick = anchorTick;
+    plain.claimedScore = claimedScore;
+    memcpy(plain.nonce, nonce, 32);
+
+    unsigned char gamma[sizeof(AntSolutionBroadcastPayload)];
+    KangarooTwelve(gammingKey, sizeof(gammingKey), gamma, sizeof(gamma));
+    for (unsigned int i = 0; i < sizeof(gamma); i++)
+    {
+        ((unsigned char *)&packet.payload)[i] = ((const unsigned char *)&plain)[i] ^ gamma[i];
     }
 
     memcpy(solution, &packet, sizeof(packet));

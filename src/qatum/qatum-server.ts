@@ -10,7 +10,8 @@ import { SocketManager } from "../managers/socket-manager";
 import { SolutionManager } from "../managers/solution-manager";
 import WorkerManager from "../managers/worker-manager";
 import { RateLimiterMemory } from "rate-limiter-flexible";
-import { isCanonicalBpp9000Nonce } from "../utils/bpp9000";
+import { isCanonicalAntNonce } from "../utils/bpp9000";
+import AntJobManager from "../managers/ant-job-manager";
 
 const rateLimitOptions = {
     points: 10,
@@ -42,6 +43,18 @@ namespace QatumServer {
                                 let jsonObjTyped =
                                     jsonObj as QatumInterface.Client.SubscribePacket;
 
+                                // Clean break: ant colony changed the job and submit shapes, and the
+                                // network drops the solutions a v1 client can build, so refusing is
+                                // kinder than letting it burn CPU on work that can never be accepted.
+                                if (
+                                    jsonObjTyped.protocolVersion !==
+                                    QatumEvents.PROTOCOL_VERSION
+                                ) {
+                                    throw new Error(
+                                        `qatum v${QatumEvents.PROTOCOL_VERSION} required: ant-colony mining, please update Qiner`
+                                    );
+                                }
+
                                 qatumSocket.wallet = jsonObjTyped.wallet;
                                 qatumSocket.worker = jsonObjTyped.worker;
                                 let candicateId =
@@ -63,7 +76,8 @@ namespace QatumServer {
                                 qatumSocket.write(
                                     QatumEvents.getAcceptedSubscribePacket(
                                         true,
-                                        null
+                                        null,
+                                        NodeManager.getTaskHashes()
                                     )
                                 );
                                 qatumSocket.write(
@@ -84,6 +98,18 @@ namespace QatumServer {
                                 qatumSocket.computorId = candicateId;
                                 qatumSocket.isConnected = true;
                                 SocketManager.addSocket(qatumSocket);
+
+                                // Without a job the worker has no anchor and cannot mine; it simply
+                                // waits for the next one rather than guessing.
+                                const job = AntJobManager.getCurrentJob();
+                                if (job) {
+                                    qatumSocket.write(
+                                        QatumEvents.getNewJobPacket(
+                                            job,
+                                            candicateId
+                                        )
+                                    );
+                                }
                             } catch (e: any) {
                                 qatumSocket.write(
                                     QatumEvents.getAcceptedSubscribePacket(
@@ -125,10 +151,40 @@ namespace QatumServer {
                                 if (
                                     jsonObjTyped.computorId.length !== 60 ||
                                     !HEX_32_BYTES.test(jsonObjTyped.seed) ||
-                                    !isCanonicalBpp9000Nonce(jsonObjTyped.nonce)
+                                    !isCanonicalAntNonce(jsonObjTyped.nonce)
                                 ) {
                                     throw new Error(
-                                        "invalid submit packet (BPP9000 nonce required)"
+                                        "invalid submit packet (canonical ant nonce required)"
+                                    );
+                                }
+
+                                // Accept any job whose anchor is still inside the node's freshness
+                                // window, not just the current one: jobs rotate every few hundred
+                                // ticks while an anchor lives for thousands, and failing a submit on
+                                // rotation would discard every walk in flight at that moment.
+                                const job = AntJobManager.getJob(
+                                    jsonObjTyped.jobId
+                                );
+                                if (!job) {
+                                    throw new Error("unknown job");
+                                }
+                                if (
+                                    !AntJobManager.isJobAcceptable(
+                                        job,
+                                        NodeManager.lastHighestTick
+                                    )
+                                ) {
+                                    throw new Error("job anchor is stale");
+                                }
+                                if (
+                                    !Number.isInteger(
+                                        jsonObjTyped.claimedScore
+                                    ) ||
+                                    jsonObjTyped.claimedScore < 0 ||
+                                    jsonObjTyped.claimedScore > job.threshold
+                                ) {
+                                    throw new Error(
+                                        "claimed score is above the epoch threshold"
                                     );
                                 }
 
@@ -155,7 +211,8 @@ namespace QatumServer {
                                         jsonObjTyped.nonce,
                                         jsonObjTyped.computorId,
                                         qatumSocket.wallet,
-                                        qatumSocket.randomUUID
+                                        qatumSocket.randomUUID,
+                                        job
                                     );
 
                                 if (!pushOk) {

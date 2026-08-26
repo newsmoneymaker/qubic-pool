@@ -6,6 +6,8 @@ import { FIVE_SECONDS, ONE_MINUTE, ONE_SECOND } from "../consts/time";
 import Platform from "../platform/platform";
 import { SolutionManager } from "./solution-manager";
 import {
+    AntAnchor,
+    AntEpochContext,
     DifficultyConfig,
     PaymentQutilData,
     SolutionNetState,
@@ -22,8 +24,10 @@ import { QubicDefinitions } from "@qubic-lib/qubic-ts-library/dist/QubicDefiniti
 import {
     BPP9000_ALGO,
     BPP9000_MAX_SCORE,
-    isCanonicalBpp9000Nonce,
+    isCanonicalAntNonce,
 } from "../utils/bpp9000";
+import AntJobManager, { ANT_ROOT_PARENT_SCORE } from "./ant-job-manager";
+import { ComputorIdManager } from "./computor-id-manger";
 
 interface Addon {
     initLogger: (cb: (type: string, msg: string) => void) => void;
@@ -42,8 +46,34 @@ interface Addon {
         seed: string,
         nonce: string,
         computorId: string,
-        md5Hash: string
+        md5Hash: string,
+        anchorDigest: string,
+        anchorTick: number,
+        parentTick: number,
+        parentSolutionIndexInTick: number
     ) => void;
+    getBpp9000TaskHashes: () => { topologyHash: string; dataHash: string };
+    getAntEpochContext: (
+        ip: string,
+        cb: (context: AntEpochContext | null) => void
+    ) => void;
+    getAnchorForTick: (
+        ip: string,
+        tick: number,
+        cb: (
+            anchor: { tick: number; digest: string; isEmpty: boolean } | null
+        ) => void
+    ) => void;
+    prepareAntSolutionData: (
+        nonceHex: string,
+        computorId: string,
+        secretSeed: string,
+        myIndentity: string,
+        parentTick: number,
+        parentSolutionIndexInTick: number,
+        anchorTick: number,
+        claimedScore: number
+    ) => Buffer;
     checkScore: (score: number, threshold: number, algo: number) => boolean;
     pay: (
         ip: string,
@@ -68,6 +98,17 @@ interface Addon {
 let addon: Addon = bindings("q");
 
 const RawSolutionSize = 172;
+// 8-byte header + 96-byte BroadcastMessage envelope + 48-byte AntSolutionBroadcastPayload.
+const RawAntSolutionSize = 152;
+// How much older than the current tick an anchor is allowed to get before it is rotated. Far inside
+// the node's freshnessWindow (15000), so in-flight walks never expire mid-search.
+const ANCHOR_MAX_AGE_TICKS = 300;
+// How far back to walk looking for a non-empty tick before giving up this round.
+const ANCHOR_SEARCH_DEPTH = 50;
+// Read from the addon rather than duplicated here: the scorer already enforces these, and a second
+// copy in TS would silently drift on the next task rotation.
+const { topologyHash: ANT_TASK_TOPOLOGY_HASH, dataHash: ANT_TASK_DATA_HASH } =
+    addon.getBpp9000TaskHashes();
 
 namespace NodeManager {
     export let internalAddon = addon;
@@ -99,6 +140,16 @@ namespace NodeManager {
         pool: Number(process.env.INITIAL_POOL_DIFFICULTY),
         net: Number(process.env.INITIAL_NET_DIFFICULTY),
     };
+
+    // Per-epoch ant parameters, read from the node. Null until the first successful fetch, and
+    // mining stays parked until then: submitting against a guessed threshold or a stale task hash
+    // forfeits the computor's deposit on every solution.
+    export let antContext: AntEpochContext | null = null;
+    // Set when the node's canonical task hashes disagree with the loaded bpp9000.task. Hard stop:
+    // the node scores with ITS task, so our claimed score can never match.
+    export let antTaskMismatch = false;
+    // The tick every current job's mutation walk is bound to. Only non-empty ticks carry an anchor.
+    export let currentAnchor: AntAnchor | null = null;
 
     export let solutionsToSubmitQueue: SolutionNetState[] = [];
 
@@ -147,6 +198,13 @@ namespace NodeManager {
                 `${DATA_PATH}/difficulty.json`,
                 JSON.stringify(difficulty)
             );
+
+            if (antContext) {
+                fs.writeFileSync(
+                    `${DATA_PATH}/antContext.json`,
+                    JSON.stringify(antContext)
+                );
+            }
 
             fs.writeFileSync(
                 `${DATA_PATH}/solutionsToSubmitQueue.json`,
@@ -230,7 +288,9 @@ namespace NodeManager {
             const validSolutions = scoredSolutions.filter(
                 (solution: SolutionNetState) =>
                     solution.algo === BPP9000_ALGO &&
-                    isCanonicalBpp9000Nonce(solution.nonce)
+                    isCanonicalAntNonce(solution.nonce) &&
+                    Number.isInteger(solution.anchorTick) &&
+                    typeof solution.anchorDigest === "string"
             );
             if (validSolutions.length !== scoredSolutions.length) {
                 LOG(
@@ -327,12 +387,28 @@ namespace NodeManager {
         }
     }
 
+    // Scores are error counts, so a HIGHER number is an easier target: pool >= net means workers are
+    // credited shares for solutions the network itself would reject, which is the point of share mode.
     export function setDifficulty(newDiff: { pool?: number; net?: number }) {
         const candidate = { ...difficulty, ...newDiff };
         validateDifficulty(candidate);
         difficulty = candidate;
 
         //broadcast
+        SocketManager.broadcast(
+            QatumEvents.getNewDifficultyPacket(difficulty.pool)
+        );
+    }
+
+    // net tracks the node's live epoch threshold rather than a configured value: anything above it is
+    // rejected on chain. pool is nudged up with it so share mode never asks for MORE than the net does.
+    function applyNetThreshold(threshold: number) {
+        if (!Number.isInteger(threshold) || threshold < 1) return;
+        if (difficulty.net === threshold) return;
+
+        const pool = Math.max(difficulty.pool, threshold);
+        difficulty = { pool, net: threshold };
+        LOG("node", `net difficulty follows epoch threshold: ${threshold}`);
         SocketManager.broadcast(
             QatumEvents.getNewDifficultyPacket(difficulty.pool)
         );
@@ -380,9 +456,22 @@ namespace NodeManager {
         seed: string,
         nonce: string,
         computorId: string,
-        md5Hash: string
+        md5Hash: string,
+        anchorDigest: string,
+        anchorTick: number,
+        parentTick: number,
+        parentSolutionIndexInTick: number
     ) {
-        addon.pushSolutionToVerifyQueue(seed, nonce, computorId, md5Hash);
+        addon.pushSolutionToVerifyQueue(
+            seed,
+            nonce,
+            computorId,
+            md5Hash,
+            anchorDigest,
+            anchorTick,
+            parentTick,
+            parentSolutionIndexInTick
+        );
     }
 
     export function initLogger() {
@@ -431,10 +520,12 @@ namespace NodeManager {
             try {
                 isProcessing = true;
                 if (solution) {
-                    let rawSolutionData = NodeManager.prepareSolutionData(
+                    let rawSolutionData = NodeManager.prepareAntSolutionData(
                         solution.nonce,
-                        solution.seed,
                         solution.computorId,
+                        solution.parentTick,
+                        solution.parentSolutionIndexInTick,
+                        solution.anchorTick,
                         solution.resultScore
                     );
                     let signedSolution =
@@ -473,8 +564,18 @@ namespace NodeManager {
         if (md5Hash.length > 32) {
             md5Hash = md5Hash.slice(0, 32);
         }
+        let theSolutionForParent =
+            SolutionManager.getSolutionFromVerifying(md5Hash) ||
+            SolutionManager.getSolutionFromClusterVerifying(md5Hash);
+        // Root parents record the worst possible score, so a depth-1 child clears this trivially and
+        // the threshold is the only real gate. It becomes load-bearing when the tree walk lands.
+        const parentScore =
+            theSolutionForParent?.parentScore ?? ANT_ROOT_PARENT_SCORE;
+
         let isShare = addon.checkScore(resultScore, difficulty.pool, algo);
-        let isSolution = addon.checkScore(resultScore, difficulty.net, algo);
+        let isSolution =
+            addon.checkScore(resultScore, difficulty.net, algo) &&
+            resultScore < parentScore;
 
         if (difficulty.pool === difficulty.net) {
             //we dont use share in this case (solo mining)
@@ -495,9 +596,7 @@ namespace NodeManager {
             );
         }
 
-        let theSolution =
-            SolutionManager.getSolutionFromVerifying(md5Hash) ||
-            SolutionManager.getSolutionFromClusterVerifying(md5Hash);
+        let theSolution = theSolutionForParent;
 
         if (theSolution) {
             const verified = SolutionManager.markAsVerified(md5Hash, {
@@ -583,14 +682,27 @@ namespace NodeManager {
         LOG("node", "my identity: " + myIndentity);
 
         await initToNodeSocket();
+
+        // Mining stays parked until the node tells us this epoch's threshold, task hashes and a live
+        // anchor. Everything after this is driven by watchMiningSeed's periodic refresh.
+        if (!(await syncAntEpochContext())) {
+            LOG("warning", "could not read the ant epoch context yet; mining is parked");
+        }
+        await syncAnchor(true);
+        AntJobManager.refresh();
     }
 
     export async function signRawSolutionData(
         data: Uint8Array
     ): Promise<Uint8Array> {
-        if (data.length !== RawSolutionSize) {
+        // Both the legacy solution packet and the ant broadcast are signed the same way: K12 over
+        // everything past the request header, signature appended.
+        if (
+            data.length !== RawSolutionSize &&
+            data.length !== RawAntSolutionSize
+        ) {
             throw new Error(
-                `Invalid data size: ${data.length}, expected: ${RawSolutionSize}`
+                `Invalid data size: ${data.length}, expected: ${RawSolutionSize} or ${RawAntSolutionSize}`
             );
         }
         // check if private key or public key is all zero
@@ -613,9 +725,9 @@ namespace NodeManager {
         const signature = schnorrq.sign(myPrivateKey, myPublicKey, digest);
 
         // append signature to data
-        const signedData = new Uint8Array(RawSolutionSize + signature.length);
+        const signedData = new Uint8Array(data.length + signature.length);
         signedData.set(data, 0);
-        signedData.set(signature, RawSolutionSize);
+        signedData.set(signature, data.length);
 
         // return signed data
         return signedData;
@@ -657,6 +769,53 @@ namespace NodeManager {
         return buff;
     }
 
+    // Stage 1 of an ant submission: hand the solution to the computor that owns the tree. That
+    // computor's node re-scores it, publishes the on-chain transaction and funds the 1,000,000 QU
+    // deposit from its own balance - the pool posts nothing on chain and risks nothing here.
+    export function prepareAntSolutionData(
+        nonceHex: string,
+        computorId: string,
+        parentTick: number,
+        parentSolutionIndexInTick: number,
+        anchorTick: number,
+        claimedScore: number
+    ): Buffer {
+        if (nonceHex.length !== 64) {
+            throw new Error(`Invalid nonce length: ${nonceHex.length}`);
+        }
+        if (computorId.length !== 60) {
+            throw new Error(
+                `Invalid computorId length: ${computorId.length}, expected: 60`
+            );
+        }
+        if (
+            !Number.isInteger(claimedScore) ||
+            claimedScore < 0 ||
+            claimedScore > BPP9000_MAX_SCORE
+        ) {
+            throw new Error(`Invalid BPP9000 score: ${claimedScore}`);
+        }
+        if (!Number.isInteger(anchorTick) || anchorTick <= 0) {
+            throw new Error(`Invalid anchor tick: ${anchorTick}`);
+        }
+        if (!myIndentity || myIndentity.length !== 60) {
+            throw new Error(
+                "Identity is not set, please init node manager first"
+            );
+        }
+
+        return addon.prepareAntSolutionData(
+            nonceHex,
+            computorId,
+            currentSecretSeed,
+            myIndentity,
+            parentTick,
+            parentSolutionIndexInTick,
+            anchorTick,
+            claimedScore
+        );
+    }
+
     export async function sendSolutionV2(data: Uint8Array): Promise<boolean> {
         return new Promise(async (resolve, reject) => {
             let ip = await getRandomIpFromList();
@@ -675,6 +834,139 @@ namespace NodeManager {
 
     export function getMiningSeed() {
         return currentMiningSeed;
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Ant colony: epoch context and anchors
+    // ------------------------------------------------------------------------------------------
+
+    // True when the pool knows enough to hand out work. Everything else is a hard stop rather than a
+    // degraded mode, because a wrong threshold or a wrong task costs 1,000,000 QU per submission.
+    // The task hashes this build scores against; sent to workers so they can refuse a wrong task file
+    // before wasting a single walk.
+    export function getTaskHashes() {
+        return {
+            topologyHash: ANT_TASK_TOPOLOGY_HASH,
+            dataHash: ANT_TASK_DATA_HASH,
+        };
+    }
+
+    export function canMineAnt() {
+        return antContext !== null && !antTaskMismatch && currentAnchor !== null;
+    }
+
+    export async function syncAntEpochContext(): Promise<boolean> {
+        const ip = await getRandomIpFromList();
+        if (!ip) return false;
+
+        const context = await new Promise<AntEpochContext | null>((resolve) => {
+            addon.getAntEpochContext(ip, resolve);
+        });
+        if (!context) return false;
+
+        // The node scores against ITS pinned task. If ours differs, every claimed score is wrong and
+        // every submission forfeits the deposit - so stop rather than mine garbage.
+        const mismatch =
+            context.topologyHash.toLowerCase() !==
+                ANT_TASK_TOPOLOGY_HASH.toLowerCase() ||
+            context.dataHash.toLowerCase() !== ANT_TASK_DATA_HASH.toLowerCase();
+        if (mismatch !== antTaskMismatch) {
+            antTaskMismatch = mismatch;
+            if (mismatch) {
+                LOG(
+                    "error",
+                    `TASK MISMATCH: node scores against a different bpp9000 task ` +
+                        `(topology ${context.topologyHash}, data ${context.dataHash}). Mining is halted.`
+                );
+            } else {
+                LOG("node", "bpp9000 task matches the node's canonical hashes");
+            }
+        }
+
+        // The spectrum digest IS the mining seed the random2 pool is built from. If the two node
+        // reads disagree we are mid-transition; trust the epoch context and let the next sync settle.
+        if (
+            currentMiningSeed &&
+            context.spectrumDigest.toLowerCase() !==
+                currentMiningSeed.toLowerCase()
+        ) {
+            LOG(
+                "warning",
+                "epoch spectrum digest differs from the synced mining seed; epoch transition?"
+            );
+        }
+
+        const previousEpoch = antContext?.epoch;
+        antContext = context;
+        applyNetThreshold(context.threshold);
+
+        if (previousEpoch !== undefined && previousEpoch !== context.epoch) {
+            await onAntEpochChanged(previousEpoch, context.epoch);
+        }
+        return true;
+    }
+
+    // Trees and roots reset with the new spectrum digest, and the node's anchor ring is rebuilt, so
+    // everything still in flight from the old epoch is unsubmittable. Drop it rather than let it
+    // trickle out and get rejected.
+    async function onAntEpochChanged(oldEpoch: number, newEpoch: number) {
+        LOG("node", `ant epoch ${oldEpoch} -> ${newEpoch}, flushing in-flight work`);
+        currentAnchor = null;
+        solutionsToSubmitQueue = [];
+        SolutionManager.clearAllQueue();
+        ComputorIdManager.clearSubmittedSolutions();
+        await syncAnchor(true);
+    }
+
+    // Anchors come only from non-empty ticks: an empty tick records no TickData and therefore no
+    // anchor digest, and a solution anchored on one is rejected as stale WITH the deposit forfeited.
+    // Walk back from the latest tick until the node hands us a real one.
+    export async function syncAnchor(force = false): Promise<boolean> {
+        if (antTaskMismatch) return false;
+
+        const tip = Math.max(lastHighestTick, Explorer?.ticksData?.tickInfo?.tick || 0);
+        if (!tip) return false;
+
+        if (
+            !force &&
+            currentAnchor &&
+            tip - currentAnchor.tick < ANCHOR_MAX_AGE_TICKS
+        ) {
+            return true;
+        }
+
+        const ip = await getRandomIpFromList();
+        if (!ip) return false;
+
+        // Start one behind the tip: the current tick has no committed TickData yet.
+        for (let i = 1; i <= ANCHOR_SEARCH_DEPTH; i++) {
+            const tick = tip - i;
+            if (tick <= 0) break;
+
+            const anchor = await new Promise<{
+                tick: number;
+                digest: string;
+                isEmpty: boolean;
+            } | null>((resolve) => {
+                addon.getAnchorForTick(ip, tick, resolve);
+            });
+
+            if (!anchor) return false;
+            if (anchor.isEmpty) continue;
+
+            if (currentAnchor?.tick !== anchor.tick) {
+                currentAnchor = { tick: anchor.tick, digest: anchor.digest };
+                LOG("node", `anchor tick ${anchor.tick} digest=${anchor.digest}`);
+                return true;
+            }
+            return true;
+        }
+
+        LOG(
+            "warning",
+            `no non-empty tick found in the last ${ANCHOR_SEARCH_DEPTH} ticks below ${tip}`
+        );
+        return false;
     }
 
     export async function syncMiningSeed() {
@@ -742,6 +1034,9 @@ namespace NodeManager {
                     );
                     LOG("node", "new seed: " + currentMiningSeed);
                 }
+                await syncAntEpochContext();
+                await syncAnchor();
+                AntJobManager.refresh();
                 isProcessing = false;
                 failedCount = 0;
             } catch (e: any) {

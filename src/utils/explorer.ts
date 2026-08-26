@@ -15,6 +15,7 @@ import fs from "fs";
 import LOG from "./logger";
 import QatumDb from "../database/db";
 import Platform from "../platform/platform";
+import { ANT_SOLUTION_INPUT_TYPE, antSolutionKey } from "./bpp9000";
 
 namespace Explorer {
     export let ticksData: TickInfo;
@@ -75,23 +76,41 @@ namespace Explorer {
         }
     }
 
-    export function getSolutionDataFromTransaction(
+    // An ant solution reaches the chain as AntColonyMiningSolutionTransaction: inputType 12, a
+    // 48-byte payload of parentTick | parentSolutionIndexInTick | anchorTick | claimedScore | nonce,
+    // published by the COMPUTOR under its own key. Unlike the old solution transaction it carries no
+    // mining seed - the seed is the epoch's spectrum digest, the same for every solution that epoch.
+    export function getAntSolutionDataFromTransaction(
         transaction: Transaction
-    ): SolutionData | null {
+    ): {
+        nonce: string;
+        parentTick: number;
+        parentSolutionIndexInTick: number;
+        anchorTick: number;
+        claimedScore: number;
+    } | null {
         if (
-            transaction.destId ===
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFXIB" &&
-            transaction.inputType === 2 &&
-            (transaction.inputHex.length === 128 ||
-                transaction.inputHex.length === 144)
+            transaction.destId !==
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFXIB" ||
+            transaction.inputType !== ANT_SOLUTION_INPUT_TYPE ||
+            transaction.inputHex.length !== 96
         ) {
-            return {
-                miningSeed: transaction.inputHex.slice(0, 64),
-                nonce: transaction.inputHex.slice(64, 128),
-            };
+            return null;
         }
 
-        return null;
+        const readU32 = (offset: number) =>
+            Buffer.from(
+                transaction.inputHex.slice(offset * 2, offset * 2 + 8),
+                "hex"
+            ).readUInt32LE(0);
+
+        return {
+            parentTick: readU32(0),
+            parentSolutionIndexInTick: readU32(4),
+            anchorTick: readU32(8),
+            claimedScore: readU32(12),
+            nonce: transaction.inputHex.slice(32, 96),
+        };
     }
 
     // dont need this anymore, but keep it for future use
@@ -191,21 +210,32 @@ namespace Explorer {
                     if (!ComputorIdManager.getComputorId(transaction.sourceId))
                         continue;
 
-                    let solutionData =
-                        getSolutionDataFromTransaction(transaction);
+                    let antData =
+                        getAntSolutionDataFromTransaction(transaction);
 
-                    if (solutionData)
+                    if (antData)
                         solutionsData.push({
-                            seed: solutionData.miningSeed,
-                            nonce: solutionData.nonce,
+                            // The seed is not carried on chain any more; it is the epoch's spectrum
+                            // digest, identical for every solution in the epoch.
+                            seed: "",
+                            nonce: antData.nonce,
                             computorId: transaction.sourceId,
                             md5Hash: await md5(
-                                solutionData.miningSeed +
-                                    solutionData.nonce +
-                                    transaction.sourceId
+                                antSolutionKey(
+                                    transaction.sourceId,
+                                    antData.parentTick,
+                                    antData.parentSolutionIndexInTick,
+                                    antData.nonce
+                                )
                             ),
                             submittedAt: 0,
                             from: "network",
+                            anchorTick: antData.anchorTick,
+                            anchorDigest: "",
+                            parentTick: antData.parentTick,
+                            parentSolutionIndexInTick:
+                                antData.parentSolutionIndexInTick,
+                            parentScore: 0xffffffff,
                         });
                 }
 

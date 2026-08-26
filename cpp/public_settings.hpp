@@ -35,6 +35,11 @@ static constexpr unsigned long long BPP9000_NUMBER_OF_NEIGHBORS = 3;
 static constexpr unsigned long long BPP9000_POPULATION_THRESHOLD = 64;
 static constexpr unsigned long long BPP9000_NUMBER_OF_MUTATIONS = 100;
 static constexpr unsigned long long BPP9000_NUMBER_OF_WINDOWS = BPP9000_SEQUENCE_LENGTH - BPP9000_WINDOW_WIDTH;
-static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 3838;
+static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 4000;
+
+// Ant colony fallbacks. The live values come from RESPOND_ANT_EPOCH_CONTEXT; these only cover the
+// window before the first successful epoch-context fetch.
+static constexpr unsigned int ANT_PUBLISH_WINDOW_TICKS = 15000;
+static constexpr unsigned int ANT_MAX_CHILDREN_PER_PARENT = 0;
 
 static constexpr long long NEURON_VALUE_LIMIT = 1LL;

@@ -32,9 +32,13 @@ export interface Transaction {
     txId: string;
 }
 
+// One accepted solution as read back from chain. Ant transactions carry no mining seed - the seed is
+// the epoch's spectrum digest - so a solution is identified by the parent it extends plus its nonce,
+// exactly like the node's replay key.
 export interface SolutionData {
     nonce: string;
-    miningSeed: string;
+    parentTick: number;
+    parentSolutionIndexInTick: number;
 }
 
 export interface Solution {
@@ -44,6 +48,15 @@ export interface Solution {
     md5Hash: string;
     submittedAt: number;
     from: string; //wallet
+    // Ant colony: scoring is bound to the anchor tick's digest and to the parent this child extends,
+    // so both travel with the solution through every verify queue (local and cluster).
+    anchorTick: number;
+    anchorDigest: string;
+    parentTick: number;
+    parentSolutionIndexInTick: number;
+    // The score the child must strictly beat. 0xFFFFFFFF for the virtual root, which every depth-1
+    // child beats trivially - the threshold is then the only score gate.
+    parentScore: number;
 }
 
 export type SolutionPendingToProcess = Solution & {
@@ -203,7 +216,43 @@ export interface NodesApiPostData {
 
 export interface DifficultyConfig {
     pool: number;
+    // Derived from the live epoch context, not configurable: the node rejects anything above it.
     net: number;
+}
+
+// Per-epoch ant parameters, read from RESPOND_ANT_EPOCH_CONTEXT. The doc is explicit that these
+// change between epochs and must never be hardcoded.
+export interface AntEpochContext {
+    spectrumDigest: string;
+    topologyHash: string;
+    dataHash: string;
+    threshold: number;
+    freshnessWindow: number;
+    solutionCount: number;
+    freeAnnSlotsCount: number;
+    maxChildrenPerParent: number;
+    epoch: number;
+}
+
+// The tick a child's mutation walk is bound to. Only non-empty ticks carry an anchor.
+export interface AntAnchor {
+    tick: number;
+    digest: string;
+}
+
+// One unit of work handed to a worker. Phase 1 always points at the virtual root, so no parent ANN
+// needs to cross the wire; phase 2 adds parentAnnHex here.
+export interface AntJob {
+    jobId: string;
+    computorId: string;
+    seed: string;
+    anchorTick: number;
+    anchorDigest: string;
+    threshold: number;
+    parentTick: number;
+    parentSolutionIndexInTick: number;
+    parentScore: number;
+    createdAt: number;
 }
 
 export interface TotalSolutionsStats {
@@ -217,6 +266,11 @@ export interface SystemStatusApi {
     lastFetchScoreTime: number;
     lastHighestTickFromCurrentNodes: number;
     lastHighestTickFromExplorer: number;
+    antContext: AntEpochContext | null;
+    antTaskMismatch: boolean;
+    currentAnchor: AntAnchor | null;
+    canMineAnt: boolean;
+    currentJob: AntJob | null;
 }
 
 export type PaymentDbState = "all" | "unpaid" | "paid";

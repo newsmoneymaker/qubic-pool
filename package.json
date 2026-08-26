@@ -6,7 +6,7 @@
     "scripts": {
         "test": "npm run build && node --test test/bpp9000.test.js",
         "configure": "node-gyp configure",
-        "build": "node-gyp build && npx tsc",
+        "build": "node-gyp build && tsc",
         "start": "node ts-build/index.js",
         "start:verify": "node ts-build/index.js --mode verify"
     },

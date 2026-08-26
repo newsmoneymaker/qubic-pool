@@ -17,6 +17,8 @@ import ApiData from "../utils/qli-apis/global-data";
 import { ClusterSocketManager } from "../verification-cluster/cluster-socket-manager";
 import jwt from "jsonwebtoken";
 import Explorer from "../utils/explorer";
+import AntJobManager from "../managers/ant-job-manager";
+import { BPP9000_MAX_SCORE } from "../utils/bpp9000";
 
 namespace HttpServer {
     function verifyTokenMiddleware(req: Request, res: any, next: any) {
@@ -60,6 +62,14 @@ namespace HttpServer {
                 lastFetchScoreTime: ComputorIdManager.lastFetchScoreTime,
                 lastHighestTickFromCurrentNodes: NodeManager.lastHighestTick,
                 lastHighestTickFromExplorer: Explorer.ticksData.tickInfo.tick,
+                // Ant colony health. canMineAnt false means no work is being handed out at all:
+                // either the epoch context has not been read yet, the task hashes disagree with the
+                // node, or no non-empty tick could be found to anchor on.
+                antContext: NodeManager.antContext,
+                antTaskMismatch: NodeManager.antTaskMismatch,
+                currentAnchor: NodeManager.currentAnchor,
+                canMineAnt: NodeManager.canMineAnt(),
+                currentJob: AntJobManager.getCurrentJob(),
             });
         });
 
@@ -455,7 +465,16 @@ namespace HttpServer {
         });
 
         app.get("/difficulty", verifyTokenMiddleware, (req, res) => {
-            res.send(NodeManager.getDifficulty());
+            res.send({
+                ...NodeManager.getDifficulty(),
+                // net is derived from the node's live epoch threshold, so the UI shows it read-only.
+                netIsDerived: true,
+                threshold: NodeManager.antContext?.threshold ?? null,
+                epoch: NodeManager.antContext?.epoch ?? null,
+                freshnessWindow:
+                    NodeManager.antContext?.freshnessWindow ?? null,
+                maxScore: BPP9000_MAX_SCORE,
+            });
         });
 
         app.get("/solutionData", verifyTokenMiddleware, async (req, res) => {

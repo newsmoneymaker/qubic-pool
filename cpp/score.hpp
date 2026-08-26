@@ -15,20 +15,9 @@ enum ScoreStatus
     ScoreStatusTaskNotLoaded,
 };
 
-template <unsigned long long solutionBufferCount>
-struct ScoreFunction
+namespace score_engine
 {
-    score_engine::ScoreEngine<
-        score_engine::NeuraxonParams<
-        NEURAXON_NUMBER_OF_INPUT_NEURONS,
-        NEURAXON_NUMBER_OF_OUTPUT_NEURONS,
-        NEURAXON_NUMBER_OF_TICKS,
-        NEURAXON_NUMBER_OF_NEIGHBORS,
-        NEURAXON_POPULATION_THRESHOLD,
-        NEURAXON_NUMBER_OF_MUTATIONS,
-        NEURAXON_SOLUTION_THRESHOLD_DEFAULT>,
-
-        score_engine::Bpp9000Params<
+    using Bpp9000ParamsT = Bpp9000Params<
         BPP9000_NUMBER_OF_INPUT_NEURONS,
         BPP9000_NUMBER_OF_OUTPUT_NEURONS,
         BPP9000_SEQUENCE_LENGTH,
@@ -37,8 +26,30 @@ struct ScoreFunction
         BPP9000_NUMBER_OF_NEIGHBORS,
         BPP9000_POPULATION_THRESHOLD,
         BPP9000_NUMBER_OF_MUTATIONS,
-        BPP9000_SOLUTION_THRESHOLD_DEFAULT>
-    > _computeBuffer[solutionBufferCount];
+        BPP9000_SOLUTION_THRESHOLD_DEFAULT>;
+
+    using NeuraxonParamsT = NeuraxonParams<
+        NEURAXON_NUMBER_OF_INPUT_NEURONS,
+        NEURAXON_NUMBER_OF_OUTPUT_NEURONS,
+        NEURAXON_NUMBER_OF_TICKS,
+        NEURAXON_NUMBER_OF_NEIGHBORS,
+        NEURAXON_POPULATION_THRESHOLD,
+        NEURAXON_NUMBER_OF_MUTATIONS,
+        NEURAXON_SOLUTION_THRESHOLD_DEFAULT>;
+
+    // The bpp9000 scorer the ant colony branches on; exposes ANN (the inheritable per-neuron LUT).
+    using ScoreBpp9000T = ScoreBpp9000<Bpp9000ParamsT>;
+
+    using ScoreEngineT = ScoreEngine<NeuraxonParamsT, Bpp9000ParamsT>;
+}
+
+template <unsigned long long solutionBufferCount>
+struct ScoreFunction
+{
+    score_engine::ScoreEngineT _computeBuffer[solutionBufferCount];
+
+    // Scratch for the ant root derivation, one per engine slot and covered by that slot's own lock.
+    score_engine::ScoreBpp9000T::ANN _antRootScratch[solutionBufferCount];
 
     volatile char random2PoolLock;
     unsigned char state[score_engine::STATE_SIZE];
@@ -186,6 +197,45 @@ struct ScoreFunction
         RELEASE(solutionEngineLock[processor_Number]);
         return result;
     }
+    // Ant colony main score function.
+    // Score a child by inheriting its parent's network and walking it with the child's own seeds.
+    // parentAnn == nullptr means the parent is the submitter's root, which is derived here from the
+    // pubkey. Returns INVALID_SCORE_VALUE for a non-canonical nonce, in which case outChildAnn is not
+    // written: bestANN would still hold the previous call's network.
+    unsigned int computeAntChildScore(
+        const unsigned long long processor_Number,
+        const score_engine::ScoreBpp9000T::ANN* parentAnn,
+        const m256i& publicKey,
+        const m256i& nonce,
+        const m256i& anchorDigest,
+        score_engine::ScoreBpp9000T::ANN& outChildAnn)
+    {
+        const int solutionBufIdx = (int)(processor_Number % solutionBufferCount);
+        ACQUIRE(solutionEngineLock[solutionBufIdx]);
+
+        score_engine::ScoreBpp9000T& engine = _computeBuffer[solutionBufIdx]._bpp9000Score;
+
+        // Derived into this slot's scratch rather than the engine's own buffer: deriveRootANN() uses
+        // currentANN as working space.
+        const score_engine::ScoreBpp9000T::ANN* parent = parentAnn;
+        if (parent == nullptr)
+        {
+            engine.deriveRootANN(publicKey.m256i_u8, poolVec, _antRootScratch[solutionBufIdx]);
+            parent = &_antRootScratch[solutionBufIdx];
+        }
+
+        const unsigned int childScore = engine.computeScoreFromParent(
+            *parent, publicKey.m256i_u8, nonce.m256i_u8, anchorDigest.m256i_u8, poolVec);
+
+        if (childScore != score_engine::INVALID_SCORE_VALUE)
+        {
+            engine.getBestANN(outChildAnn);
+        }
+
+        RELEASE(solutionEngineLock[solutionBufIdx]);
+        return childScore;
+    }
+
     // main score function
     unsigned int operator()(const unsigned long long processor_Number, const m256i& publicKey, const m256i& miningSeed, const m256i& nonce)
     {

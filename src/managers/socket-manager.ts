@@ -21,6 +21,10 @@ namespace SocketManager {
         return socketMap;
     }
 
+    export function getSockets() {
+        return Object.values(socketMap);
+    }
+
     export function broadcast(data: string) {
         for (let key in socketMap) {
             if (!socketMap[key].isConnected) continue;

@@ -2,10 +2,12 @@ import { md5 } from "hash-wasm";
 import NodeManager from "./node-manager";
 import os from "os";
 import {
+    AntJob,
     Solution,
     SolutionNetState,
     SolutionPendingToProcess,
 } from "../types/type";
+import { antSolutionKey } from "../utils/bpp9000";
 import LOG from "../utils/logger";
 import { DATA_PATH } from "../consts/path";
 import fs from "fs";
@@ -195,7 +197,12 @@ namespace SolutionManager {
 
     export async function push(solution: Solution) {
         let md5Hash = await md5(
-            solution.seed + solution.nonce + solution.computorId
+            antSolutionKey(
+                solution.computorId,
+                solution.parentTick,
+                solution.parentSolutionIndexInTick,
+                solution.nonce
+            )
         );
         if (
             solutionQueue.has(md5Hash) ||
@@ -211,6 +218,11 @@ namespace SolutionManager {
             md5Hash,
             submittedAt: solution.submittedAt,
             from: solution.from,
+            anchorTick: solution.anchorTick,
+            anchorDigest: solution.anchorDigest,
+            parentTick: solution.parentTick,
+            parentSolutionIndexInTick: solution.parentSolutionIndexInTick,
+            parentScore: solution.parentScore,
         });
 
         return md5Hash;
@@ -221,9 +233,17 @@ namespace SolutionManager {
         nonce: string,
         computorId: string,
         wallet: string,
-        workerUUID: string
+        workerUUID: string,
+        job: AntJob
     ) {
-        let md5Hash = await md5(seed + nonce + computorId);
+        let md5Hash = await md5(
+            antSolutionKey(
+                computorId,
+                job.parentTick,
+                job.parentSolutionIndexInTick,
+                nonce
+            )
+        );
         if (
             solutionQueue.has(md5Hash) ||
             solutionVerifyingQueue.has(md5Hash) ||
@@ -241,6 +261,11 @@ namespace SolutionManager {
             from: wallet,
             workerUUID,
             submittedAt: Date.now(),
+            anchorTick: job.anchorTick,
+            anchorDigest: job.anchorDigest,
+            parentTick: job.parentTick,
+            parentSolutionIndexInTick: job.parentSolutionIndexInTick,
+            parentScore: job.parentScore,
         });
 
         return true;
@@ -255,7 +280,8 @@ namespace SolutionManager {
             let isWriteForComputorIdOk = ComputorIdManager.writeSolution(
                 solution.computorId,
                 solution.nonce,
-                solution.seed
+                solution.parentTick,
+                solution.parentSolutionIndexInTick
             );
 
             if (!isWriteForComputorIdOk) {
@@ -313,7 +339,11 @@ namespace SolutionManager {
                     solution.seed,
                     solution.nonce,
                     solution.computorId,
-                    md5Hash
+                    md5Hash,
+                    solution.anchorDigest,
+                    solution.anchorTick,
+                    solution.parentTick,
+                    solution.parentSolutionIndexInTick
                 );
             } else {
                 solutionClusterVerifyingQueue.set(md5Hash, solution);
@@ -349,6 +379,7 @@ namespace SolutionManager {
         solutionVerifyingQueue.clear();
         solutionClusterVerifyingQueue.clear();
         solutionVerifiedQueue.clear();
+        solutionsPendingToGetProcessQueue.clear();
     }
 
     export function markAsVerified(

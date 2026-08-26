@@ -23,6 +23,7 @@ import { ClusterSocketManager } from "../verification-cluster/cluster-socket-man
 import Explorer from "../utils/explorer";
 import PaymentManager from "./payment-manager";
 import QatumDb from "../database/db";
+import { antSolutionKey } from "../utils/bpp9000";
 import { wait } from "../utils/wait";
 
 export namespace ComputorIdManager {
@@ -93,24 +94,37 @@ export namespace ComputorIdManager {
         };
     }
 
+    // Keyed the way the node keys its replay filter: (pubkey, parentRef, nonce). The anchor is
+    // excluded on purpose - a fresh anchor does not make the same nonce on the same parent a new
+    // solution, and resubmitting it would only earn RejectReplay.
     export function writeSolution(
         computorId: string,
         nonce: string,
-        miningSeed: string
+        parentTick: number,
+        parentSolutionIndexInTick: number
     ) {
         if (!computorIdMap[computorId]) {
             return false;
         }
 
+        const key = antSolutionKey(
+            computorId,
+            parentTick,
+            parentSolutionIndexInTick,
+            nonce
+        );
+
         //check if this solution is written before
-        if (computorIdMap[computorId].submittedSolutions[miningSeed + nonce]) {
+        if (computorIdMap[computorId].submittedSolutions[key]) {
             return false;
         }
 
         if (
             computorIdMap[computorId].solutionsFetched.find((solution, _) => {
                 return (
-                    solution.miningSeed === miningSeed &&
+                    solution.parentTick === parentTick &&
+                    solution.parentSolutionIndexInTick ===
+                        parentSolutionIndexInTick &&
                     solution.nonce === nonce
                 );
             })
@@ -118,7 +132,7 @@ export namespace ComputorIdManager {
             return false;
         }
 
-        computorIdMap[computorId].submittedSolutions[miningSeed + nonce] = {
+        computorIdMap[computorId].submittedSolutions[key] = {
             isWrittenToBC: false,
             submittedTime: Date.now(),
         };
@@ -630,15 +644,27 @@ export namespace ComputorIdManager {
 
     export function markSolutionAsWrittenToBC(
         computorId: string,
-        miningSeed: string,
-        nonce: string
+        nonce: string,
+        parentTick: number,
+        parentSolutionIndexInTick: number
     ) {
         if (!getComputorId(computorId)) return;
-        if (!getComputorId(computorId).submittedSolutions[miningSeed + nonce])
-            return;
-        getComputorId(computorId).submittedSolutions[
-            miningSeed + nonce
-        ].isWrittenToBC = true;
+        const key = antSolutionKey(
+            computorId,
+            parentTick,
+            parentSolutionIndexInTick,
+            nonce
+        );
+        if (!getComputorId(computorId).submittedSolutions[key]) return;
+        getComputorId(computorId).submittedSolutions[key].isWrittenToBC = true;
+    }
+
+    // Trees and roots reset with the epoch's new spectrum digest, so last epoch's replay keys mean
+    // nothing and holding them would block legitimate resubmissions.
+    export function clearSubmittedSolutions() {
+        for (let computorId in computorIdMap) {
+            computorIdMap[computorId].submittedSolutions = {};
+        }
     }
 
     export function pushToFetched(computorId: string, solution: SolutionData) {
@@ -646,7 +672,9 @@ export namespace ComputorIdManager {
         if (
             getComputorId(computorId).solutionsFetched.find(
                 (s) =>
-                    s.miningSeed === solution.miningSeed &&
+                    s.parentTick === solution.parentTick &&
+                    s.parentSolutionIndexInTick ===
+                        solution.parentSolutionIndexInTick &&
                     s.nonce === solution.nonce
             )
         )
@@ -718,16 +746,19 @@ export namespace ComputorIdManager {
                 let solutionsData = await Explorer.getSolutionsDataInTick(tick);
                 for (let solution of solutionsData) {
                     pushToFetched(solution.computorId, {
-                        miningSeed: solution.seed,
                         nonce: solution.nonce,
+                        parentTick: solution.parentTick,
+                        parentSolutionIndexInTick:
+                            solution.parentSolutionIndexInTick,
                     });
 
                     SolutionManager.trySetWritten(solution.md5Hash);
 
                     markSolutionAsWrittenToBC(
                         solution.computorId,
-                        solution.seed,
-                        solution.nonce
+                        solution.nonce,
+                        solution.parentTick,
+                        solution.parentSolutionIndexInTick
                     );
                 }
             }
@@ -758,29 +789,35 @@ export namespace ComputorIdManager {
                                 tx.moneyFlew
                             ) {
                                 let solutionData =
-                                    Explorer.getSolutionDataFromTransaction(
+                                    Explorer.getAntSolutionDataFromTransaction(
                                         tx.transaction
                                     );
 
                                 if (!solutionData) continue;
 
                                 solutionsFetched.push({
-                                    miningSeed: solutionData.miningSeed,
                                     nonce: solutionData.nonce,
+                                    parentTick: solutionData.parentTick,
+                                    parentSolutionIndexInTick:
+                                        solutionData.parentSolutionIndexInTick,
                                 });
 
                                 let md5Hash = await md5(
-                                    solutionData.miningSeed +
-                                        solutionData.nonce +
-                                        computorId
+                                    antSolutionKey(
+                                        computorId,
+                                        solutionData.parentTick,
+                                        solutionData.parentSolutionIndexInTick,
+                                        solutionData.nonce
+                                    )
                                 );
 
                                 SolutionManager.trySetWritten(md5Hash);
 
                                 markSolutionAsWrittenToBC(
                                     computorId,
-                                    solutionData.miningSeed,
-                                    solutionData.nonce
+                                    solutionData.nonce,
+                                    solutionData.parentTick,
+                                    solutionData.parentSolutionIndexInTick
                                 );
                             }
                         }
