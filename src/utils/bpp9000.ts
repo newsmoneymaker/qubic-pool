@@ -28,3 +28,7 @@ export function antSolutionKey(
 ) {
     return `${computorId}:${parentTick}:${parentSolutionIndexInTick}:${nonce.toLowerCase()}`;
 }
+
+// SOLUTION_SECURITY_DEPOSIT: what a computor stakes on every ant solution it publishes. Refunded when
+// the solution is accepted and its claimed score matches the node's recompute, kept otherwise.
+export const ANT_SOLUTION_SECURITY_DEPOSIT = 1_000_000;

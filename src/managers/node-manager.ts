@@ -398,6 +398,8 @@ namespace NodeManager {
         SocketManager.broadcast(
             QatumEvents.getNewDifficultyPacket(difficulty.pool)
         );
+        // Workers mine to the pool threshold, so a change to it is a new job.
+        AntJobManager.refresh();
     }
 
     // net tracks the node's live epoch threshold rather than a configured value: anything above it is
@@ -412,6 +414,7 @@ namespace NodeManager {
         SocketManager.broadcast(
             QatumEvents.getNewDifficultyPacket(difficulty.pool)
         );
+        AntJobManager.refresh();
     }
 
     export function getDifficulty() {

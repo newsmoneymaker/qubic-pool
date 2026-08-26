@@ -85,7 +85,9 @@ epoch, so it changes only at an epoch boundary.
     seed: "81fc8bb8...";       // string : same value as NewSeedPacket
     anchorTick: 73912345;      // integer : ABSOLUTE tick the walk is bound to
     anchorDigest: "54ba8fded70f55d660977d169d6a2ab6d7711b11f2b49596fbab1d5bf968a961"; // 32 bytes hex
-    threshold: 4000;           // integer : epoch accept bound; a hit needs score <= threshold
+    threshold: 4200;           // integer : SUBMIT bound - the pool difficulty, same value as
+                               //           NewDifficultyPacket. In share mode this is looser than
+                               //           the network threshold; the pool applies that one itself.
     parentTick: 0;                     // integer : (0, 4294967295) means the identity's virtual root
     parentSolutionIndexInTick: 4294967295;
     parentScore: 4294967295;   // integer : a hit must score STRICTLY below this

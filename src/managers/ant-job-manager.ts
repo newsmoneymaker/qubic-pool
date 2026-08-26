@@ -49,15 +49,19 @@ namespace AntJobManager {
         }
 
         const anchor = NodeManager.currentAnchor!;
-        const context = NodeManager.antContext!;
         const seed = NodeManager.getMiningSeed();
         if (!seed) return false;
+
+        // Workers mine to the POOL threshold, not the net one. In share mode pool > net (a higher
+        // error count is an easier target), and a worker held to the net threshold would never earn
+        // a share. The pool re-checks each hit against the net threshold before broadcasting it.
+        const threshold = NodeManager.difficulty.pool;
 
         const current = getCurrentJob();
         if (
             current &&
             current.anchorTick === anchor.tick &&
-            current.threshold === context.threshold &&
+            current.threshold === threshold &&
             current.seed === seed
         ) {
             return false;
@@ -71,7 +75,7 @@ namespace AntJobManager {
             seed,
             anchorTick: anchor.tick,
             anchorDigest: anchor.digest,
-            threshold: context.threshold,
+            threshold,
             // Phase 1 mines depth-1 children only: every job extends the identity's virtual root, so
             // no parent ANN has to cross the wire. Phase 2 fills these from the identity tree.
             parentTick: ANT_ROOT_TICK,

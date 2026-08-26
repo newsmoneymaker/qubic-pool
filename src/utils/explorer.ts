@@ -261,6 +261,18 @@ namespace Explorer {
         };
     }
 
+    // Every ant solution a computor publishes carries a refundable SOLUTION_SECURITY_DEPOSIT that the
+    // COMPUTOR funds from its own balance. An identity below that cannot publish at all, so its
+    // workers mine for nothing - which is why the balance is worth surfacing next to the id.
+    export async function getBalanceOfAId(computorId: string): Promise<number> {
+        const response = await qfetch(
+            `https://rpc.qubic.org/v1/balances/${computorId}`
+        );
+        const json = await response.json();
+        const balance = Number(json?.balance?.balance);
+        return Number.isFinite(balance) ? balance : 0;
+    }
+
     export async function getTransactionsOfAId(
         computorId: string,
         startTick: number,

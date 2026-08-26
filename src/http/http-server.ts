@@ -474,6 +474,11 @@ namespace HttpServer {
                 freshnessWindow:
                     NodeManager.antContext?.freshnessWindow ?? null,
                 maxScore: BPP9000_MAX_SCORE,
+                // Ant health, on the same panel because it answers the same question the operator
+                // came here to ask: are we mining, and at what threshold?
+                canMineAnt: NodeManager.canMineAnt(),
+                antTaskMismatch: NodeManager.antTaskMismatch,
+                anchorTick: NodeManager.currentAnchor?.tick ?? null,
             });
         });
 

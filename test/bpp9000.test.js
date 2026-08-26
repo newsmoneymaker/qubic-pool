@@ -114,6 +114,59 @@ test("ant solution packets have the stage-1 broadcast shape", async () => {
     assert.equal(packet.readUIntLE(0, 3), 216);
 });
 
+// The node switches on the first byte of the gamming key to decide what a broadcast is. Get that
+// wrong and every submission is read as some other message type and silently discarded, so decrypt
+// the packet the same way the node does and check both the selector and the payload round-trip.
+test("ant solution packets decrypt to MESSAGE_TYPE_ANT_SOLUTION", async () => {
+    const secretSeed = "b".repeat(55);
+    const helper = new QubicHelper();
+    const poolIdentity = (await helper.createIdPackage(secretSeed)).publicId;
+    // A different identity than the signer, so the node treats the message as unencrypted and the
+    // shared-key half of the preimage is 32 zero bytes - the same branch a pool always takes.
+    const computorId = (await helper.createIdPackage("c".repeat(55))).publicId;
+
+    const nonce = "010a64" + "5b".repeat(29);
+    const parentTick = 0;
+    const parentIndex = 0xffffffff;
+    const anchorTick = 73_912_345;
+    const claimedScore = 3901;
+
+    const packet = addon.prepareAntSolutionData(
+        nonce,
+        computorId,
+        secretSeed,
+        poolIdentity,
+        parentTick,
+        parentIndex,
+        anchorTick,
+        claimedScore
+    );
+
+    const gammingNonce = packet.subarray(8 + 64, 8 + 96);
+    const encrypted = packet.subarray(8 + 96);
+    assert.equal(encrypted.length, 48);
+
+    const { K12 } = await require("@qubic-lib/qubic-ts-library").default.crypto;
+
+    const sharedKeyAndGammingNonce = new Uint8Array(64);
+    sharedKeyAndGammingNonce.set(gammingNonce, 32);
+    const gammingKey = new Uint8Array(32);
+    K12(sharedKeyAndGammingNonce, gammingKey, 32);
+
+    // MESSAGE_TYPE_ANT_SOLUTION
+    assert.equal(gammingKey[0], 3);
+
+    const gamma = new Uint8Array(48);
+    K12(gammingKey, gamma, 48);
+    const payload = Buffer.from(encrypted.map((byte, i) => byte ^ gamma[i]));
+
+    assert.equal(payload.readUInt32LE(0), parentTick);
+    assert.equal(payload.readUInt32LE(4), parentIndex);
+    assert.equal(payload.readUInt32LE(8), anchorTick);
+    assert.equal(payload.readUInt32LE(12), claimedScore);
+    assert.equal(payload.subarray(16).toString("hex"), nonce);
+});
+
 test("explorer reads ant solution transactions", () => {
     const nonce = "010164" + "22".repeat(29);
     // parentTick | parentSolutionIndexInTick | anchorTick | claimedScore, all little-endian uint32.

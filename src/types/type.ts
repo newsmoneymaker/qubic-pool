@@ -137,6 +137,11 @@ export interface ComputorIdData {
     targetScore: number | undefined;
     ip: string;
     lastUpdateScoreTime: number;
+    // QU held by this identity. Every ant solution it publishes stakes a refundable
+    // ANT_SOLUTION_SECURITY_DEPOSIT from this balance, so an identity below that cannot publish and
+    // its workers mine for nothing.
+    balance: number;
+    lastBalanceCheckTime: number;
     // we use map for faster access
     submittedSolutions: {
         //md5Hash: {isWrittenToBC, submittedTime}
@@ -159,6 +164,9 @@ export interface ComputorIdDataApi {
     targetScore: number | undefined;
     ip: string;
     lastUpdateScoreTime: number;
+    balance: number;
+    // True when the identity cannot cover the deposit its next published solution needs.
+    canFundDeposit: boolean;
     // we use map for faster access
     submittedSolutions: {
         isWrittenToBC: number;

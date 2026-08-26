@@ -23,7 +23,10 @@ import { ClusterSocketManager } from "../verification-cluster/cluster-socket-man
 import Explorer from "../utils/explorer";
 import PaymentManager from "./payment-manager";
 import QatumDb from "../database/db";
-import { antSolutionKey } from "../utils/bpp9000";
+import {
+    ANT_SOLUTION_SECURITY_DEPOSIT,
+    antSolutionKey,
+} from "../utils/bpp9000";
 import { wait } from "../utils/wait";
 
 export namespace ComputorIdManager {
@@ -60,6 +63,10 @@ export namespace ComputorIdManager {
                 ip: computorIdMap[computorId].ip,
                 lastUpdateScoreTime:
                     computorIdMap[computorId].lastUpdateScoreTime,
+                balance: computorIdMap[computorId].balance,
+                canFundDeposit:
+                    computorIdMap[computorId].balance >=
+                    ANT_SOLUTION_SECURITY_DEPOSIT,
                 submittedSolutions: {
                     isWrittenToBC: Object.values(
                         computorIdMap[computorId].submittedSolutions
@@ -89,6 +96,8 @@ export namespace ComputorIdManager {
             followingAvgScore: false,
             targetScore: undefined,
             lastUpdateScoreTime: 0,
+            balance: 0,
+            lastBalanceCheckTime: 0,
             solutionsFetched: [],
             submittedSolutions: {},
         };
@@ -298,6 +307,9 @@ export namespace ComputorIdManager {
             );
             fetchingTimes++;
         }, ONE_SECOND * 10);
+
+        await syncBalances();
+        setInterval(syncBalances, THREE_MINUTES);
     }
 
     export function createRandomIdWithMaxTotalHashrate(
@@ -890,6 +902,36 @@ export namespace ComputorIdManager {
         await fetchScoreV2();
     }
 
+    // A computor that cannot cover the deposit publishes nothing, so its workers mine for nothing.
+    // The balance moves slowly, so this runs on its own slow timer rather than with the score sync.
+    export async function syncBalances() {
+        for (let computorId in computorIdMap) {
+            try {
+                computorIdMap[computorId].balance =
+                    await Explorer.getBalanceOfAId(computorId);
+                computorIdMap[computorId].lastBalanceCheckTime = Date.now();
+
+                if (
+                    computorIdMap[computorId].mining &&
+                    computorIdMap[computorId].balance <
+                        ANT_SOLUTION_SECURITY_DEPOSIT
+                ) {
+                    LOG(
+                        "warning",
+                        `${computorId} holds ${computorIdMap[computorId].balance} QU, ` +
+                            `below the ${ANT_SOLUTION_SECURITY_DEPOSIT} QU ant solution deposit - ` +
+                            `it cannot publish solutions`
+                    );
+                }
+            } catch (error: any) {
+                LOG(
+                    "error",
+                    `ComputorIdManager.syncBalances(${computorId}): ${error.message}`
+                );
+            }
+        }
+    }
+
     export function addComputorId(
         computorId: string,
         newSettings: ComputorEditableFields = {}
@@ -905,6 +947,8 @@ export namespace ComputorIdManager {
             targetScore: undefined,
             ip: "",
             lastUpdateScoreTime: 0,
+            balance: 0,
+            lastBalanceCheckTime: 0,
             solutionsFetched: [],
             submittedSolutions: {},
             ...newSettings,
