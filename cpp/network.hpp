@@ -893,6 +893,20 @@ struct Socket
         return true;
     }
 
+    // Operator-signed read queries (REQUEST_ANT_IDENTITY_TREE / REQUEST_ANT_PARENT_ANN) append a
+    // 64-byte signature over K12(payload), checked against the node's configured operator key. There
+    // is no monotonic nonce: replaying a read only costs a duplicate answer, and consuming a nonce
+    // would put a polling pool in contention with every other operator command.
+    //
+    // Unused while the pool mines depth-1 children; it is the piece the tree walk needs, kept here so
+    // the signing scheme lives next to the structs it signs.
+    static void signRequestPayload(const void *payload, unsigned int payloadSize,
+                                   const char *operatorSeed, unsigned char signature[SIGNATURE_SIZE])
+    {
+        // signData already is "K12 the bytes, sign the digest with the seed's key".
+        signData(operatorSeed, (const uint8_t *)payload, payloadSize, signature);
+    }
+
     // Walks back from `fromTick` until a tick that actually carries an anchor. Runs on ONE socket:
     // every probe of an empty tick ends in an END_RESPONSE that costs a full receive timeout, so
     // reconnecting per tick would turn a run of empty ticks into a minutes-long stall.

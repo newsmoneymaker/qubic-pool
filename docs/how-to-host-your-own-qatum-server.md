@@ -49,11 +49,13 @@ NODE_IPS = "0.0.0.0,127.0.0.1" # qubic nodes ip, should add 4 ips with highest t
 SECRET_SEED = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" # qubic secret seed used to submit solution (must has at least 1 billion qubic) and pay reward for miners
 
 # BPP9000 scores are errors, so lower is better and score <= threshold passes.
+# Scores are error counts, so a HIGHER number is an easier target.
 # POOL equal to NET --> Solo Mode
 # POOL greater than NET --> Share Mode
-# Keep NET_DIFFICULTY aligned manually with the current Qubic threshold (3838 at Core v1.301.3).
-INITIAL_POOL_DIFFICULTY = 3838
-INITIAL_NET_DIFFICULTY = 3838
+# NET is no longer yours to set: the pool reads the epoch threshold from the node and follows it.
+# This value only covers the window before the first successful epoch-context read.
+INITIAL_POOL_DIFFICULTY = 4200
+INITIAL_NET_DIFFICULTY = 4000
 ```
 Example for `verify` mode
 
@@ -65,11 +67,13 @@ MODE = "verify" # main | verify
 MAX_VERIFICATION_THREADS = 1 # remove this line to use max threads
 
 # BPP9000 scores are errors, so lower is better and score <= threshold passes.
+# Scores are error counts, so a HIGHER number is an easier target.
 # POOL equal to NET --> Solo Mode
 # POOL greater than NET --> Share Mode
-# Keep NET_DIFFICULTY aligned manually with the current Qubic threshold (3838 at Core v1.301.3).
-INITIAL_POOL_DIFFICULTY = 3838
-INITIAL_NET_DIFFICULTY = 3838
+# NET is no longer yours to set: the pool reads the epoch threshold from the node and follows it.
+# This value only covers the window before the first successful epoch-context read.
+INITIAL_POOL_DIFFICULTY = 4200
+INITIAL_NET_DIFFICULTY = 4000
 
 # only set when MODE = "verify"
 CLUSTER_MAIN_SERVER = "host:port" # qatum main server which this verification server will help

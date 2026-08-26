@@ -49,8 +49,10 @@ namespace AntJobManager {
         }
 
         const anchor = NodeManager.currentAnchor!;
+        // An all-zero seed is the node's "idle" marker and would build a pool of zeros, so it is
+        // not a seed we can mine against.
         const seed = NodeManager.getMiningSeed();
-        if (!seed) return false;
+        if (!seed || /^0+$/.test(seed)) return false;
 
         // Workers mine to the POOL threshold, not the net one. In share mode pool > net (a higher
         // error count is an easier target), and a worker held to the net threshold would never earn

@@ -869,6 +869,17 @@ namespace NodeManager {
         });
         if (!context) return false;
 
+        // A zero spectrum digest means the node has not initialised its colony for this epoch. Every
+        // root derived from it would be wrong, so treat it as "no context yet" rather than mining
+        // against a pool of zeros.
+        if (/^0+$/.test(context.spectrumDigest)) {
+            LOG(
+                "warning",
+                "node returned a zero spectrum digest; ant colony not initialised there yet"
+            );
+            return false;
+        }
+
         // The node scores against ITS pinned task. If ours differs, every claimed score is wrong and
         // every submission forfeits the deposit - so stop rather than mine garbage.
         const mismatch =
