@@ -94,6 +94,9 @@ const RawAntSolutionSize = 152;
 // How much older than the current tick an anchor is allowed to get before it is rotated. Far inside
 // the node's freshnessWindow (15000), so in-flight walks never expire mid-search.
 const ANCHOR_MAX_AGE_TICKS = 300;
+// Headroom kept between an anchor's age and the freshness window when deciding to submit: the tick
+// advances while the broadcast and the computor's publish are in flight.
+const ANCHOR_SUBMIT_MARGIN_TICKS = 1000;
 // How far back to walk looking for a non-empty tick before giving up this round. The walk runs
 // node-side on one socket, so this is bounded by how long an empty stretch we tolerate, not by
 // round-trip cost.
@@ -293,7 +296,17 @@ namespace NodeManager {
                     } queued solutions from obsolete mining algorithms`
                 );
             }
-            solutionsToSubmitQueue = validSolutions;
+            // Not restored for submission: these were queued before the restart, so their anchors
+            // have almost certainly left the freshness window and publishing them would forfeit a
+            // deposit each. Kept only for the count in the log.
+            if (validSolutions.length) {
+                LOG(
+                    "warning",
+                    `discarded ${validSolutions.length} queued solutions from before the restart; ` +
+                        `their anchors are stale`
+                );
+            }
+            solutionsToSubmitQueue = [];
         } catch (error: any) {
             if (error.message.includes("no such file or directory")) {
                 LOG(
@@ -508,6 +521,18 @@ namespace NodeManager {
         }
     }
 
+    // A solution is only publishable while its anchor is inside the node's freshness window. Past
+    // that the node answers RejectStale and KEEPS the computor's 1,000,000 QU deposit, so an expired
+    // solution has to be dropped rather than sent. Margin, because the tick advances while the
+    // transaction is in flight.
+    function isSubmittable(solution: SolutionNetState): boolean {
+        const window = antContext?.freshnessWindow;
+        if (!window) return false;
+
+        const age = lastHighestTick - solution.anchorTick;
+        return age >= 0 && age < window - ANCHOR_SUBMIT_MARGIN_TICKS;
+    }
+
     export function watchAndSubmitSolution() {
         let isProcessing = false;
         setInterval(async () => {
@@ -515,6 +540,17 @@ namespace NodeManager {
             let solution = solutionsToSubmitQueue[0];
             try {
                 isProcessing = true;
+                if (solution && !isSubmittable(solution)) {
+                    solutionsToSubmitQueue.shift();
+                    LOG(
+                        "warning",
+                        `dropped solution ${solution.md5Hash}: anchor ${solution.anchorTick} is ` +
+                            `${lastHighestTick - solution.anchorTick} ticks behind, outside the ` +
+                            `freshness window — submitting it would forfeit the deposit`
+                    );
+                    isProcessing = false;
+                    return;
+                }
                 if (solution) {
                     let rawSolutionData = NodeManager.prepareAntSolutionData(
                         solution.nonce,
@@ -535,6 +571,8 @@ namespace NodeManager {
                 isProcessing = false;
             } catch (e: any) {
                 if (solution) {
+                    // Rotate to the back so one unsendable solution does not block the queue. The
+                    // freshness check above is what eventually retires it.
                     solutionsToSubmitQueue.shift();
                     solutionsToSubmitQueue.push(solution);
                 }

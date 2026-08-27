@@ -280,6 +280,67 @@ test("a v1 client is refused at subscribe", async () => {
     assert.equal(v2.error, "No computor id available");
 });
 
+// Publishing past the freshness window is not a missed opportunity, it is a 1,000,000 QU loss: the
+// node answers RejectStale and keeps the computor's deposit. So an aged solution has to leave the
+// queue unsent.
+test("a stale-anchored solution is dropped instead of submitted", async () => {
+    const NodeManagerModule = require("../ts-build/managers/node-manager").default;
+
+    NodeManagerModule.antContext = {
+        spectrumDigest: "a".repeat(64),
+        ...NodeManagerModule.getTaskHashes(),
+        threshold: 4000,
+        freshnessWindow: 15000,
+        solutionCount: 0,
+        freeAnnSlotsCount: 0,
+        maxChildrenPerParent: 0,
+        epoch: 228,
+    };
+    NodeManagerModule.lastHighestTick = 1_000_000;
+
+    const make = (anchorTick) => ({
+        seed: "b".repeat(64),
+        nonce: "010a64" + "c".repeat(58),
+        computorId: "D".repeat(60),
+        md5Hash: `anchor-${anchorTick}`,
+        submittedAt: Date.now(),
+        from: "test",
+        anchorTick,
+        anchorDigest: "e".repeat(64),
+        parentTick: 0,
+        parentSolutionIndexInTick: 0xffffffff,
+        parentScore: 0xffffffff,
+        algo: 1,
+        resultScore: 3900,
+        isSolution: true,
+        isWritten: false,
+        isShare: false,
+    });
+
+    // Fresh, exactly at the margin, and long expired.
+    NodeManagerModule.solutionsToSubmitQueue.length = 0;
+    NodeManagerModule.solutionsToSubmitQueue.push(
+        make(1_000_000 - 20_000), // older than the whole window
+        make(1_000_000 - 14_500), // inside the window but past the in-flight margin
+        make(1_000_000 - 100) // fresh
+    );
+
+    NodeManager.watchAndSubmitSolution();
+
+    // The submit timer runs twice a second; two ticks are enough to retire both stale entries.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+
+    const left = NodeManagerModule.solutionsToSubmitQueue.map((s) => s.md5Hash);
+    assert.ok(
+        !left.includes("anchor-980000"),
+        "a solution older than the freshness window must not stay queued"
+    );
+    assert.ok(
+        !left.includes("anchor-985500"),
+        "a solution inside the in-flight margin must not stay queued"
+    );
+});
+
 test("verification refuses a missing BPP9000 task before starting", () => {
     assert.throws(
         () => addon.initVerifyThread(1, "/missing/bpp9000.task", () => {}),
