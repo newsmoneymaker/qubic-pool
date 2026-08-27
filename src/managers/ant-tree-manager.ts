@@ -31,11 +31,23 @@ namespace AntTreeManager {
     let pending: PendingSolution[] = [];
 
     let operatorSeed = "";
-    // Consecutive query failures per computor. Tree reads are disabled after enough of them and
+    // Only nodes built with our key as their OPERATOR answer a tree read, and a pool's node list is
+    // usually mixed. Picking at random would fail most of the time and look like the tree being
+    // unavailable, so the ones that answer are remembered and preferred.
+    let operatorCapableIps: Set<string> = new Set();
+    let operatorRefusedIps: Set<string> = new Set();
+    // Nodes get reconfigured, so a refusal is not held against an ip forever.
+    let lastCapabilityReset = Date.now();
+    const CAPABILITY_RESET_MS = ONE_SECOND * 600;
+    // How many different nodes to try before concluding the tree is unreadable this round.
+    const MAX_IPS_PER_ROUND = 4;
+    // Consecutive rounds in which no node answered. Tree reads back off after enough of them and are
     // retried later; mining continues from the root throughout.
     let queryFailures: Map<string, number> = new Map();
     // Computors we have already reported as having no server-side ANNs to check against.
     let warnedUnverifiable: Set<string> = new Set();
+    // The node that answered the last tree read; the ANN cross-check has to ask the same one.
+    let readIp = "";
     const MAX_QUERY_FAILURES = 5;
     // Give up matching a solution to a tree node after this many polls. It was almost certainly
     // rejected - most likely the score did not reproduce on the node.
@@ -126,12 +138,44 @@ namespace AntTreeManager {
         );
     }
 
-    async function resolveFor(computorId: string, ip: string) {
-        const listing = await NodeManager.getAntIdentityTree(
-            ip,
-            computorId,
-            operatorSeed
-        );
+    // Candidate nodes for an operator-signed read, ones known to accept our key first.
+    async function operatorIps(): Promise<string[]> {
+        if (Date.now() - lastCapabilityReset > CAPABILITY_RESET_MS) {
+            lastCapabilityReset = Date.now();
+            operatorRefusedIps.clear();
+        }
+
+        const ips: string[] = [];
+        for (let i = 0; i < MAX_IPS_PER_ROUND * 2 && ips.length < MAX_IPS_PER_ROUND; i++) {
+            const ip = await NodeManager.getRandomIpFromList();
+            if (ip && !ips.includes(ip)) ips.push(ip);
+        }
+
+        return ips.sort((a, b) => {
+            const rank = (ip: string) =>
+                operatorCapableIps.has(ip) ? 0 : operatorRefusedIps.has(ip) ? 2 : 1;
+            return rank(a) - rank(b);
+        });
+    }
+
+    async function resolveFor(computorId: string, ips: string[]) {
+        let listing = null;
+        for (const candidate of ips) {
+            listing = await NodeManager.getAntIdentityTree(
+                candidate,
+                computorId,
+                operatorSeed
+            );
+            if (listing) {
+                operatorCapableIps.add(candidate);
+                operatorRefusedIps.delete(candidate);
+                readIp = candidate;
+                break;
+            }
+            // A node that will not answer is almost always one without our operator key.
+            operatorCapableIps.delete(candidate);
+            operatorRefusedIps.add(candidate);
+        }
 
         if (!listing) {
             const failures = (queryFailures.get(computorId) || 0) + 1;
@@ -139,8 +183,8 @@ namespace AntTreeManager {
             if (failures === MAX_QUERY_FAILURES) {
                 LOG(
                     "warning",
-                    `identity tree unreadable for ${computorId} after ${failures} tries ` +
-                        `(operator key not accepted?); mining from the root for now`
+                    `identity tree unreadable for ${computorId} on any of ${ips.length} nodes ` +
+                        `(is OPERATOR_SEED the key they were built with?); mining from the root`
                 );
             }
             return;
@@ -324,6 +368,8 @@ namespace AntTreeManager {
         pending = [];
         queryFailures.clear();
         warnedUnverifiable.clear();
+        operatorCapableIps.clear();
+        operatorRefusedIps.clear();
         NodeManager.clearAntParentAnn();
     }
 
@@ -344,6 +390,12 @@ namespace AntTreeManager {
         return {
             enabled: isEnabled(),
             pending: pending.length,
+            // Which nodes accept the operator key. All-refused is the usual reason tree mining is
+            // not happening on a pool that has OPERATOR_SEED set.
+            operatorNodes: {
+                accepting: [...operatorCapableIps],
+                refusing: [...operatorRefusedIps],
+            },
             computors: out,
         };
     }
@@ -353,16 +405,19 @@ namespace AntTreeManager {
     export async function pollOnce() {
         if (!isEnabled()) return;
 
-        const ip = await NodeManager.getRandomIpFromList();
-        if (!ip) return;
+        const ips = await operatorIps();
+        if (!ips.length) return;
 
         for (const computorId of ComputorIdManager.getMiningIds()) {
             if ((queryFailures.get(computorId) || 0) >= MAX_QUERY_FAILURES) {
-                // Retried on the next epoch or after a restart; the root keeps working.
+                // Backed off. Retried when the capability set resets, on an epoch change, or after a
+                // restart; the root keeps working throughout.
                 continue;
             }
-            await resolveFor(computorId, ip);
-            await verifyLut(computorId, ip);
+            readIp = "";
+            await resolveFor(computorId, ips);
+            // Only the node that served the tree can be expected to serve the networks behind it.
+            if (readIp) await verifyLut(computorId, readIp);
         }
     }
 

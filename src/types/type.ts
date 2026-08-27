@@ -324,6 +324,7 @@ export interface SystemStatusApi {
     antTree: {
         enabled: boolean;
         pending: number;
+        operatorNodes: { accepting: string[]; refusing: string[] };
         computors: Record<
             string,
             {
