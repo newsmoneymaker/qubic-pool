@@ -34,6 +34,8 @@ namespace AntTreeManager {
     // Consecutive query failures per computor. Tree reads are disabled after enough of them and
     // retried later; mining continues from the root throughout.
     let queryFailures: Map<string, number> = new Map();
+    // Computors we have already reported as having no server-side ANNs to check against.
+    let warnedUnverifiable: Set<string> = new Set();
     const MAX_QUERY_FAILURES = 5;
     // Give up matching a solution to a tree node after this many polls. It was almost certainly
     // rejected - most likely the score did not reproduce on the node.
@@ -198,6 +200,7 @@ namespace AntTreeManager {
                 annHex: entry.annHex,
                 lutChecked: false,
                 lutMismatch: false,
+                lutUnverified: false,
             };
             nodes.set(refKey(node.selfTick, node.selfSolutionIndexInTick), node);
             known.add(refKey(node.selfTick, node.selfSolutionIndexInTick));
@@ -229,6 +232,10 @@ namespace AntTreeManager {
     // Confirms the network we hold for a node is the one the node recorded. A child mined from a
     // wrong local copy scores differently on chain: wasted work and a forfeited deposit every time.
     // One fetch per accepted solution, once.
+    //
+    // This is a cross-check, not a dependency: we computed these networks ourselves, so a node that
+    // will not serve them back costs us the confirmation, not the ability to mine. Nodes only ever
+    // keep a bounded live ANN pool, so NOT_FOUND is a normal answer rather than a fault.
     async function verifyLut(computorId: string, ip: string) {
         for (const node of nodesOf(computorId).values()) {
             if (node.lutChecked) continue;
@@ -239,10 +246,30 @@ namespace AntTreeManager {
                 node.selfSolutionIndexInTick,
                 operatorSeed
             );
-            if (!stored) return; // node did not answer; try again next round
+
+            if (!stored.answered) {
+                // No reply at all: transient, so leave it unchecked and come back to it.
+                return;
+            }
 
             node.lutChecked = true;
-            if (stored.toLowerCase() !== node.annHex.toLowerCase()) {
+
+            if (!stored.annHex) {
+                // The node answered and has nothing stored for this ref. Final: stop asking, keep
+                // using our own copy, and say so once per computor so it is not silent.
+                node.lutUnverified = true;
+                if (!warnedUnverifiable.has(computorId)) {
+                    warnedUnverifiable.add(computorId);
+                    LOG(
+                        "warning",
+                        `node serves no stored ANN for ${computorId.slice(0, 8)}…'s solutions, so ` +
+                            `they cannot be cross-checked; extending our own copies unverified`
+                    );
+                }
+                continue;
+            }
+
+            if (stored.annHex.toLowerCase() !== node.annHex.toLowerCase()) {
                 node.lutMismatch = true;
                 LOG(
                     "warning",
@@ -296,6 +323,7 @@ namespace AntTreeManager {
         nodesByComputor.clear();
         pending = [];
         queryFailures.clear();
+        warnedUnverifiable.clear();
         NodeManager.clearAntParentAnn();
     }
 
@@ -310,6 +338,7 @@ namespace AntTreeManager {
                     : null,
                 maxDepth: all.length ? Math.max(...all.map((n) => n.depth)) : 0,
                 mismatched: all.filter((n) => n.lutMismatch).length,
+                unverified: all.filter((n) => n.lutUnverified).length,
             };
         }
         return {
@@ -317,6 +346,24 @@ namespace AntTreeManager {
             pending: pending.length,
             computors: out,
         };
+    }
+
+    // One pass: learn which tree nodes our submissions became, and confirm the networks we hold for
+    // them. Separate from the timer so it can be driven directly.
+    export async function pollOnce() {
+        if (!isEnabled()) return;
+
+        const ip = await NodeManager.getRandomIpFromList();
+        if (!ip) return;
+
+        for (const computorId of ComputorIdManager.getMiningIds()) {
+            if ((queryFailures.get(computorId) || 0) >= MAX_QUERY_FAILURES) {
+                // Retried on the next epoch or after a restart; the root keeps working.
+                continue;
+            }
+            await resolveFor(computorId, ip);
+            await verifyLut(computorId, ip);
+        }
     }
 
     export function watch() {
@@ -327,20 +374,7 @@ namespace AntTreeManager {
             if (isProcessing) return;
             isProcessing = true;
             try {
-                const ip = await NodeManager.getRandomIpFromList();
-                if (!ip) return;
-
-                for (const computorId of ComputorIdManager.getMiningIds()) {
-                    if (
-                        (queryFailures.get(computorId) || 0) >=
-                        MAX_QUERY_FAILURES
-                    ) {
-                        // Retried on the next epoch or after a restart; the root keeps working.
-                        continue;
-                    }
-                    await resolveFor(computorId, ip);
-                    await verifyLut(computorId, ip);
-                }
+                await pollOnce();
             } catch (e: any) {
                 LOG("error", "AntTreeManager.watch: " + e.message);
             } finally {

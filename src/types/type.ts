@@ -271,6 +271,9 @@ export interface AntOwnNode extends AntIdentityTreeNode {
     // Whether the node's stored ANN has been compared against ours, and whether it disagreed.
     lutChecked: boolean;
     lutMismatch: boolean;
+    // The node answered but keeps no stored network for this ref, so there was nothing to compare.
+    // We still extend it - the network is one we computed ourselves - just without confirmation.
+    lutUnverified: boolean;
 }
 
 // What the next job should extend. parentAnnHex is null for the virtual root, which every worker
@@ -328,6 +331,7 @@ export interface SystemStatusApi {
                 bestScore: number | null;
                 maxDepth: number;
                 mismatched: number;
+                unverified: number;
             }
         >;
     };

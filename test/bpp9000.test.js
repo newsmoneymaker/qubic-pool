@@ -464,6 +464,125 @@ test("scoring refuses an unregistered parent", async () => {
     assert.equal(score, 0xffffffff, "an unknown parent must not produce a score");
 });
 
+// The whole tree path end to end, with the node's answers simulated: score a solution, remember the
+// network it evolved, learn from a listing which node it became, register it, and confirm the scorer
+// will now build a child on it. This is the part that cannot be exercised against a node whose
+// operator key we do not hold, and it is where a mistake costs deposits rather than just work.
+test("an accepted solution becomes an extendable parent", async () => {
+    const NodeManagerModule = require("../ts-build/managers/node-manager").default;
+    const { ComputorIdManager: CIM } = require("../ts-build/managers/computor-id-manger");
+
+    const seed = "8b12add89bc264e01038b61b784e0778a03cd3025e1faeedda6598f197ceccc0";
+    const anchorDigest = "54ba8fded70f55d660977d169d6a2ab6d7711b11f2b49596fbab1d5bf968a961";
+    const id = "MSKFZNEKCTUIYBIJCMPGZFQYHHCDBVPLJHOVGFHFXCUDIVQQUQYLGZIGMXPN";
+    const childNonce = "010532bbe90fa21b263946830cc53e8744e270cf6e944b1cf255e85ac74a7887";
+    const grandNonce = "01074f826acecad6bf536edef3f712dad2be5dc703de6fda78b99220d2ccabe7";
+    const KEY = "treeparentvector0000000000000000";
+    const SELF_TICK = 76603071;
+    const SELF_INDEX = 3;
+
+    addon.initLogger(() => {});
+    addon.clearAntParentAnn();
+    AntTreeManager.clear();
+    AntTreeManager.init("a".repeat(55));
+
+    const scoreOne = (nonce, key, parentTick, parentIndex) =>
+        new Promise((resolve) => {
+            scored[key] = resolve;
+            addon.pushSolutionToVerifyQueue(
+                seed, nonce, id, key, anchorDigest, 1000, parentTick, parentIndex
+            );
+        });
+    const scored = {};
+
+    await new Promise((resolve) => {
+        addon.initVerifyThread(2, path.join(__dirname, "../data/bpp9000.task"), (res) => {
+            const cb = scored[res.md5Hash];
+            if (cb) { delete scored[res.md5Hash]; cb(res.resultScore); }
+        });
+        setTimeout(resolve, 400);
+    });
+
+    // A depth-1 child of the root, exactly as the pool would produce and broadcast it.
+    const childScore = await scoreOne(childNonce, KEY, 0, 0xffffffff);
+    assert.notEqual(childScore, 0xffffffff, "the child must score");
+
+    AntTreeManager.notePendingSolution({
+        md5Hash: KEY,
+        computorId: id,
+        resultScore: childScore,
+        anchorTick: 1000,
+        parentTick: 0,
+        parentSolutionIndexInTick: 0xffffffff,
+    });
+
+    // Stand in for the node: report that solution as an accepted tree node, and hand back the same
+    // network when asked, so the LUT check agrees.
+    CIM.addComputorId(id, { mining: true });
+    const realIp = NodeManagerModule.getRandomIpFromList;
+    const realTree = NodeManagerModule.getAntIdentityTree;
+    const realAnn = NodeManagerModule.getAntParentAnn;
+    let registered = null;
+    const realRegister = NodeManagerModule.registerAntParentAnn;
+
+    NodeManagerModule.getRandomIpFromList = async () => "127.0.0.1";
+    NodeManagerModule.getAntIdentityTree = async () => [
+        {
+            selfTick: SELF_TICK,
+            selfSolutionIndexInTick: SELF_INDEX,
+            parentTick: 0,
+            parentSolutionIndexInTick: 0xffffffff,
+            score: childScore,
+            childCount: 0,
+            anchorTick: 1000,
+            depth: 1,
+        },
+    ];
+    NodeManagerModule.registerAntParentAnn = (tick, index, annHex) => {
+        registered = { tick, index, annHex };
+        return realRegister(tick, index, annHex);
+    };
+    NodeManagerModule.getAntParentAnn = async () => ({
+        answered: true,
+        annHex: registered?.annHex ?? null,
+    });
+
+    try {
+        await AntTreeManager.pollOnce();
+    } finally {
+        NodeManagerModule.getRandomIpFromList = realIp;
+        NodeManagerModule.getAntIdentityTree = realTree;
+        NodeManagerModule.getAntParentAnn = realAnn;
+        NodeManagerModule.registerAntParentAnn = realRegister;
+    }
+
+    assert.ok(registered, "the accepted solution's network must be registered as a parent");
+    assert.equal(registered.tick, SELF_TICK);
+    assert.equal(registered.annHex.length, 1728 * 2);
+
+    // The next job should now extend that node instead of the root.
+    const parent = AntTreeManager.selectParent(id);
+    assert.equal(parent.parentTick, SELF_TICK);
+    assert.equal(parent.parentSolutionIndexInTick, SELF_INDEX);
+    assert.equal(parent.parentScore, childScore);
+    assert.equal(parent.parentAnnHex, registered.annHex);
+    assert.equal(parent.depth, 1);
+
+    // And the scorer builds a real child on it - the same grandchild the Qiner vector is pinned to.
+    const grandScore = await scoreOne(grandNonce, "grandchildvector00000000000000000".slice(0, 32), SELF_TICK, SELF_INDEX);
+    addon.stopVerifyThread();
+
+    assert.notEqual(grandScore, 0xffffffff, "a registered parent must be scoreable");
+    assert.ok(
+        grandScore <= childScore,
+        `a child starts from its parent's network, so it cannot score worse (${grandScore} vs ${childScore})`
+    );
+
+    CIM.removeComputorId(id);
+    AntTreeManager.clear();
+    AntTreeManager.init("");
+});
+
 test("verification refuses a missing BPP9000 task before starting", () => {
     assert.throws(
         () => addon.initVerifyThread(1, "/missing/bpp9000.task", () => {}),

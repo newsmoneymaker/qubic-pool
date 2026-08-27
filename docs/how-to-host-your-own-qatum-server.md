@@ -122,10 +122,20 @@ evolved network, so each level starts from a better place than the last. The epo
 identity by its single best score, so a pool that only ever mines depth-1 children is re-rolling from
 scratch while others descend.
 
+`OPERATOR_SEED` must be the seed whose identity the node was built with as its `OPERATOR`
+(`private_settings.h`). It is per node build, not per network: a node that does not have your key
+answers the tree query with nothing at all, and the pool falls back to root mining. The node logs
+`[ant-colony] query signature rejected` when that happens.
+
 Extending requires reading your own identity tree, which is operator-signed - hence `OPERATOR_SEED`.
 Everything about it is optional and falls back to root mining: no operator seed, a node that will not
 answer, a solution that never appears on chain, or a stored network that disagrees with ours all end
-with the pool mining depth-1 children instead of stopping. `GET /status` reports `antTree.enabled`
+with the pool mining depth-1 children instead of stopping.
+
+Nodes keep only a bounded pool of stored networks, so the cross-check that compares our copy of an
+accepted solution against the node's often has nothing to compare against - the node answers
+`NOT_FOUND`. That is normal and costs only the confirmation: the networks are ones the pool computed
+itself, so it keeps extending them, and `/status` reports how many are unverified. `GET /status` reports `antTree.enabled`
 and, per computor, how many nodes are resolved and how deep they go.
 
 Miners must speak Qatum protocol v2 or v3 (see `how-to-interact-with-qatum.md`). A v3 client can

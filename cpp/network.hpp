@@ -1043,6 +1043,12 @@ struct Socket
                     respHeader->annSizeBytes != annCapacity ||
                     payloadSize < sizeof(RespondAntParentAnnHeader) + respHeader->annSizeBytes)
                 {
+                    // Worth naming: "no ANN" and "an ANN we refused to read" are different problems,
+                    // and a bare null makes them look the same.
+                    log("node", "ant parent ANN unusable: status " + std::to_string((int)respHeader->status) +
+                                    ", annSizeBytes " + std::to_string(respHeader->annSizeBytes) +
+                                    ", expected " + std::to_string(annCapacity) +
+                                    ", payload " + std::to_string(payloadSize));
                     return 0;
                 }
                 memcpy(outAnn, (unsigned char *)respHeader + sizeof(RespondAntParentAnnHeader),

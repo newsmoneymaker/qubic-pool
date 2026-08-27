@@ -84,7 +84,7 @@ interface Addon {
         tick: number,
         index: number,
         operatorSeed: string,
-        cb: (annHex: string | null) => void
+        cb: (result: { answered: boolean; annHex: string | null }) => void
     ) => void;
     prepareAntSolutionData: (
         nonceHex: string,
@@ -893,12 +893,14 @@ namespace NodeManager {
         });
     }
 
+    // `answered` false means the node did not reply at all - worth retrying. `answered` true with a
+    // null annHex is the node saying it has no stored network for that ref, which is final.
     export async function getAntParentAnn(
         ip: string,
         tick: number,
         index: number,
         operatorSeed: string
-    ): Promise<string | null> {
+    ): Promise<{ answered: boolean; annHex: string | null }> {
         return new Promise((resolve) => {
             addon.getAntParentAnn(ip, tick, index, operatorSeed, resolve);
         });

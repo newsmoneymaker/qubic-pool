@@ -543,16 +543,24 @@ public:
     void OnOK() override
     {
         HandleScope scope(Env());
-        if (result != 1)
-        {
-            Callback().Call({Env().Null()});
-            return;
-        }
 
-        std::vector<char> hex(ANT_ANN_BYTES * 2 + 1);
-        hex[ANT_ANN_BYTES * 2] = '\0';
-        byteToHex(ann, hex.data(), ANT_ANN_BYTES);
-        Callback().Call({String::New(Env(), hex.data())});
+        // "the node has no ANN for this ref" and "the node did not answer" call for different
+        // handling: the first is final, the second is worth retrying. A bare null conflates them and
+        // makes the caller retry forever.
+        Object obj = Object::New(Env());
+        obj.Set("answered", Boolean::New(Env(), result >= 0));
+        if (result == 1)
+        {
+            std::vector<char> hex(ANT_ANN_BYTES * 2 + 1);
+            hex[ANT_ANN_BYTES * 2] = '\0';
+            byteToHex(ann, hex.data(), ANT_ANN_BYTES);
+            obj.Set("annHex", String::New(Env(), hex.data()));
+        }
+        else
+        {
+            obj.Set("annHex", Env().Null());
+        }
+        Callback().Call({obj});
     }
 
 private:
