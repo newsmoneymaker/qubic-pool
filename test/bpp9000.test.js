@@ -236,7 +236,17 @@ test("difficulty and identity balancing use lower-is-better errors", () => {
 // client still works - it just never gets a job with a parent. The version gate runs before any
 // computor lookup, so this needs no node and no configured ids.
 test("a v1 client is refused at subscribe, a v2 client is not", async () => {
-    const port = 34567;
+    // Ask the OS for a free port rather than naming one: a fixed port collides with a server left
+    // listening by an earlier run, and a random one collides with a concurrent run. Both look like
+    // this test failing rather than like a port problem.
+    const port = await new Promise((resolve, reject) => {
+        const probe = net.createServer();
+        probe.once("error", reject);
+        probe.listen(0, "127.0.0.1", () => {
+            const chosen = probe.address().port;
+            probe.close(() => resolve(chosen));
+        });
+    });
     await QatumServer.createServer(port);
 
     const subscribe = (packet) =>
