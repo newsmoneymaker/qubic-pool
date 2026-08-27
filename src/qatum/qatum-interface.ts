@@ -75,6 +75,10 @@ namespace QatumInterface {
             parentTick: number;
             parentSolutionIndexInTick: number;
             parentScore: number;
+            // The parent's network, 1728 bytes as hex. Null for the root, which the worker derives
+            // itself, and always null for a v2 client.
+            parentAnnHex: string | null;
+            depth: number;
         }
     }
 }

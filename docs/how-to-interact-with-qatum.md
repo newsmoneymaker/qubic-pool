@@ -1,12 +1,18 @@
 > Qatum use `\n` as the delimiter for packets
 
-> **Protocol v2 (ant colony).** Qubic's core no longer accepts standalone bpp9000 solutions - a node
-> drops them without scoring - so a v1 client cannot produce an accepted solution at all. v2 clients
-> must announce `protocolVersion: 2` on subscribe; anything else is refused.
+> **Protocol v3 (ant colony, tree mining).** Qubic's core no longer accepts standalone bpp9000
+> solutions - a node drops them without scoring - so a v1 client cannot produce an accepted solution
+> at all and is refused.
 >
-> What changed: a solution is now a **child** of a parent network, not a standalone walk. The pool
-> tells you which parent to extend and which tick to anchor on (`NewJobPacket`), and you return the
-> score you computed (`SubmitPacket.claimedScore`). See core `doc/ant_colony_mining.md`.
+> A solution is a **child** of a parent network, not a standalone walk. The pool tells you which
+> parent to extend and which tick to anchor on (`NewJobPacket`), and you return the score you
+> computed (`SubmitPacket.claimedScore`). See core `doc/ant_colony_mining.md`.
+>
+> **v2 vs v3.** A v3 client can inherit a parent network (`parentAnnHex`) and mine deeper in the
+> tree, where scores are better. A v2 client is still served, but only ever receives root jobs: a
+> worker that ignored `parentAnnHex` would mine from the root and report a score the pool recomputes
+> differently, so it would never be credited. Announce `protocolVersion: 3` only if you actually
+> implement the parent path.
 
 ### Step 1
 
@@ -25,7 +31,7 @@ Send a `SubscribePacket` packet
         id: 1,
         wallet: "your qubic wallet", // string : 60 uppercase characters qubic id
         worker: "your worker name", // string
-        protocolVersion: 2, // integer : required, must be 2
+        protocolVersion: 3, // integer : required. 3 = can inherit a parent network, 2 = root only
 }
 ```
 
@@ -36,7 +42,7 @@ Server will response with `SubscribePacket (Response)`
     id: 1;
     result: true; // true | false : if result is false, qatum communication ends here
     error: null; // string | null : error message if there is a error
-    protocolVersion: 2;
+    protocolVersion: 3;
     // The task the pool's node scores against. Check these against your own bpp9000 task file and
     // STOP if they differ: the node scores with its task, so your score can never match and every
     // submission forfeits the computor's deposit.
@@ -91,8 +97,18 @@ epoch, so it changes only at an epoch boundary.
     parentTick: 0;                     // integer : (0, 4294967295) means the identity's virtual root
     parentSolutionIndexInTick: 4294967295;
     parentScore: 4294967295;   // integer : a hit must score STRICTLY below this
+    parentAnnHex: null;        // string | null : the parent's network, 1728 bytes as hex.
+                               //   null for the root, which you derive yourself. Always null for a
+                               //   v2 client. If it is set, mine from THESE bytes, not from the root.
+    depth: 1;                  // integer : how deep in the tree this job's children land
 }
 ```
+
+**Parent network layout.** `parentAnnHex` is the node's canonical form: LUT rows dense by
+*updated-neuron position*, row `k` belonging to neuron `updatedNeuronIndices[k]`, with the tail rows
+zero. If your scorer indexes LUT rows by absolute neuron number (the reference `AntMiner` does), you
+must convert through that mapping first. Using the bytes directly scores a different network without
+any error - and every solution built on it is rejected.
 
 A new job is sent on subscribe and whenever the anchor rotates. Submissions against an older job are
 still accepted while that job's anchor is inside the node's freshness window, so a rotation never
@@ -103,14 +119,15 @@ discards work already in flight.
 Mining a job:
 
 1. Build the `random2` pool from `seed`.
-2. Derive the parent network. While `parentTick`/`parentSolutionIndexInTick` is
-   `(0, 4294967295)` this is `deriveRootANN(computorId's public key, pool)` - computed locally, never
-   fetched.
+2. Get the parent network. For `(0, 4294967295)` it is the virtual root:
+   `deriveRootANN(computorId's public key, pool)`, computed locally and never fetched. Otherwise it
+   is `parentAnnHex`, converted from canonical layout as above.
 3. Pick a **canonical** nonce: `nonce[0] = 1`, `nonce[1] = L` in `[1, 10]`, `nonce[2] = K` in
    `[0, 100]`, `nonce[3..31]` free. A non-canonical nonce scores as invalid and is rejected.
 4. `computeScoreFromParent(parentLUT, publicKey, nonce, anchorDigest)`.
 5. Keep it when `score <= threshold` **and** `score < parentScore`. Lower is better - the score is an
-   error count.
+   error count. Beating a parent that is itself an evolved network is the hard part: expect most
+   walks to tie rather than improve.
 
 When the client found a nonce, they should submit to the pool immediately using `SubmitPacket`
 

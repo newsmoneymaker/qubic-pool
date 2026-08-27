@@ -46,14 +46,19 @@ namespace QatumServer {
                                 // Clean break: ant colony changed the job and submit shapes, and the
                                 // network drops the solutions a v1 client can build, so refusing is
                                 // kinder than letting it burn CPU on work that can never be accepted.
+                                const version = jsonObjTyped.protocolVersion;
                                 if (
-                                    jsonObjTyped.protocolVersion !==
-                                    QatumEvents.PROTOCOL_VERSION
+                                    version !== QatumEvents.PROTOCOL_VERSION &&
+                                    version !== QatumEvents.PROTOCOL_VERSION_ROOT_ONLY
                                 ) {
                                     throw new Error(
                                         `qatum v${QatumEvents.PROTOCOL_VERSION} required: ant-colony mining, please update Qiner`
                                     );
                                 }
+                                // v2 clients mine from the root only. They still work - they just
+                                // never get a job that inherits a parent network.
+                                qatumSocket.supportsTreeJobs =
+                                    version === QatumEvents.PROTOCOL_VERSION;
 
                                 qatumSocket.wallet = jsonObjTyped.wallet;
                                 qatumSocket.worker = jsonObjTyped.worker;
@@ -101,15 +106,10 @@ namespace QatumServer {
 
                                 // Without a job the worker has no anchor and cannot mine; it simply
                                 // waits for the next one rather than guessing.
-                                const job = AntJobManager.getCurrentJob();
-                                if (job) {
-                                    qatumSocket.write(
-                                        QatumEvents.getNewJobPacket(
-                                            job,
-                                            candicateId
-                                        )
-                                    );
-                                }
+                                AntJobManager.sendJobTo(
+                                    qatumSocket,
+                                    candicateId
+                                );
                             } catch (e: any) {
                                 qatumSocket.write(
                                     QatumEvents.getAcceptedSubscribePacket(
@@ -162,12 +162,18 @@ namespace QatumServer {
                                 // window, not just the current one: jobs rotate every few hundred
                                 // ticks while an anchor lives for thousands, and failing a submit on
                                 // rotation would discard every walk in flight at that moment.
-                                const job = AntJobManager.getJob(
+                                const storedJob = AntJobManager.getJob(
                                     jsonObjTyped.jobId
                                 );
-                                if (!job) {
+                                if (!storedJob) {
                                     throw new Error("unknown job");
                                 }
+                                // A v2 worker was handed a root view of this job, so that is the
+                                // parent its nonce was actually mined against.
+                                const job = AntJobManager.effectiveJobFor(
+                                    qatumSocket,
+                                    storedJob
+                                );
                                 if (
                                     !AntJobManager.isJobAcceptable(
                                         job,

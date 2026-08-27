@@ -8,6 +8,7 @@ import { SolutionManager } from "./solution-manager";
 import {
     AntAnchor,
     AntEpochContext,
+    AntIdentityTreeNode,
     DifficultyConfig,
     PaymentQutilData,
     SolutionNetState,
@@ -28,6 +29,7 @@ import {
     isCanonicalAntNonce,
 } from "../utils/bpp9000";
 import AntJobManager from "./ant-job-manager";
+import AntTreeManager from "./ant-tree-manager";
 import { ComputorIdManager } from "./computor-id-manger";
 
 interface Addon {
@@ -63,6 +65,26 @@ interface Addon {
         fromTick: number,
         maxWalkBack: number,
         cb: (anchor: { tick: number; digest: string } | null) => void
+    ) => void;
+    takeAntAnn: (md5Hash: string) => string | null;
+    registerAntParentAnn: (
+        tick: number,
+        index: number,
+        annHex: string
+    ) => boolean;
+    clearAntParentAnn: () => void;
+    getAntIdentityTree: (
+        ip: string,
+        computorId: string,
+        operatorSeed: string,
+        cb: (nodes: AntIdentityTreeNode[] | null) => void
+    ) => void;
+    getAntParentAnn: (
+        ip: string,
+        tick: number,
+        index: number,
+        operatorSeed: string,
+        cb: (annHex: string | null) => void
     ) => void;
     prepareAntSolutionData: (
         nonceHex: string,
@@ -565,6 +587,10 @@ namespace NodeManager {
 
                     await sendSolutionV2(signedSolution);
 
+                    // Hold on to the network it evolved: if the node accepts this solution, that
+                    // network is what its children inherit.
+                    AntTreeManager.notePendingSolution(solution);
+
                     LOG("node", `solution submitted: ${solution.md5Hash}`);
                     solutionsToSubmitQueue.shift();
                 }
@@ -719,6 +745,9 @@ namespace NodeManager {
 
         // Mining stays parked until the node tells us this epoch's threshold, task hashes and a live
         // anchor. Everything after this is driven by watchMiningSeed's periodic refresh.
+        AntTreeManager.init(process.env.OPERATOR_SEED || "");
+        AntTreeManager.watch();
+
         if (!(await syncAntEpochContext())) {
             LOG("warning", "could not read the ant epoch context yet; mining is parked");
         }
@@ -831,6 +860,51 @@ namespace NodeManager {
     }
 
     // ------------------------------------------------------------------------------------------
+    // Ant colony: tree reads and the parent-network store
+    // ------------------------------------------------------------------------------------------
+
+    // The network a verified solution evolved. Taken once - the caller owns it after this.
+    export function takeAntAnn(md5Hash: string): string | null {
+        return addon.takeAntAnn(md5Hash);
+    }
+
+    // Makes a network extendable: verification refuses to score a child whose parent is unknown.
+    export function registerAntParentAnn(
+        tick: number,
+        index: number,
+        annHex: string
+    ) {
+        return addon.registerAntParentAnn(tick, index, annHex);
+    }
+
+    export function clearAntParentAnn() {
+        addon.clearAntParentAnn();
+    }
+
+    // Both reads are operator-signed and resolve to null on any failure, because a pool that cannot
+    // read its tree is not broken - it just mines from the root.
+    export async function getAntIdentityTree(
+        ip: string,
+        computorId: string,
+        operatorSeed: string
+    ): Promise<AntIdentityTreeNode[] | null> {
+        return new Promise((resolve) => {
+            addon.getAntIdentityTree(ip, computorId, operatorSeed, resolve);
+        });
+    }
+
+    export async function getAntParentAnn(
+        ip: string,
+        tick: number,
+        index: number,
+        operatorSeed: string
+    ): Promise<string | null> {
+        return new Promise((resolve) => {
+            addon.getAntParentAnn(ip, tick, index, operatorSeed, resolve);
+        });
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Ant colony: epoch context and anchors
     // ------------------------------------------------------------------------------------------
 
@@ -920,6 +994,8 @@ namespace NodeManager {
         solutionsToSubmitQueue = [];
         SolutionManager.clearAllQueue();
         ComputorIdManager.clearSubmittedSolutions();
+        // Trees reset with the new spectrum digest: last epoch's refs name nothing.
+        AntTreeManager.clear();
         await syncAnchor(true);
     }
 

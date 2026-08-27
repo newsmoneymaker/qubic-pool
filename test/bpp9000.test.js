@@ -8,6 +8,8 @@ const net = require("node:net");
 const { isCanonicalAntNonce } = require("../ts-build/utils/bpp9000");
 const QatumServer = require("../ts-build/qatum/qatum-server").default;
 const QatumEvents = require("../ts-build/qatum/qatum-events").default;
+const AntTreeManager = require("../ts-build/managers/ant-tree-manager").default;
+const AntJobManager = require("../ts-build/managers/ant-job-manager").default;
 const Explorer = require("../ts-build/utils/explorer").default;
 const NodeManager = require("../ts-build/managers/node-manager").default;
 const { ComputorIdManager } = require("../ts-build/managers/computor-id-manger");
@@ -230,9 +232,10 @@ test("difficulty and identity balancing use lower-is-better errors", () => {
 });
 
 // The clean break, end to end on a real socket: a v1 client cannot build a solution the network
-// accepts, so the server has to turn it away rather than hand it work it will waste CPU on. The
-// version gate runs before any computor lookup, so this needs no node and no configured ids.
-test("a v1 client is refused at subscribe", async () => {
+// accepts, so the server has to turn it away rather than hand it work it will waste CPU on. A v2
+// client still works - it just never gets a job with a parent. The version gate runs before any
+// computor lookup, so this needs no node and no configured ids.
+test("a v1 client is refused at subscribe, a v2 client is not", async () => {
     const port = 34567;
     await QatumServer.createServer(port);
 
@@ -266,18 +269,37 @@ test("a v1 client is refused at subscribe", async () => {
     });
     assert.equal(v1.id, QatumEvents.eventsId.SUBSCRIBE);
     assert.equal(v1.result, false);
-    assert.match(v1.error, /qatum v2 required/);
+    assert.match(v1.error, /ant-colony mining/);
 
-    // A v2 client gets past the gate. It still fails here for want of a computor id, which is the
-    // next check - what matters is that the version is no longer what stops it.
-    const v2 = await subscribe({
+    // Both supported versions get past the gate. They still fail here for want of a computor id,
+    // which is the next check - what matters is that the version is not what stops them.
+    for (const version of [
+        QatumEvents.PROTOCOL_VERSION,
+        QatumEvents.PROTOCOL_VERSION_ROOT_ONLY,
+    ]) {
+        const accepted = await subscribe({
+            id: QatumEvents.eventsId.SUBSCRIBE,
+            wallet,
+            worker: `v${version}`,
+            protocolVersion: version,
+        });
+        assert.equal(accepted.result, false);
+        assert.equal(
+            accepted.error,
+            "No computor id available",
+            `v${version} must get past the version gate`
+        );
+    }
+
+    // A version we do not serve is refused like v1.
+    const future = await subscribe({
         id: QatumEvents.eventsId.SUBSCRIBE,
         wallet,
-        worker: "current",
-        protocolVersion: QatumEvents.PROTOCOL_VERSION,
+        worker: "future",
+        protocolVersion: QatumEvents.PROTOCOL_VERSION + 1,
     });
-    assert.equal(v2.result, false);
-    assert.equal(v2.error, "No computor id available");
+    assert.equal(future.result, false);
+    assert.match(future.error, /ant-colony mining/);
 });
 
 // Publishing past the freshness window is not a missed opportunity, it is a 1,000,000 QU loss: the
@@ -339,6 +361,107 @@ test("a stale-anchored solution is dropped instead of submitted", async () => {
         !left.includes("anchor-985500"),
         "a solution inside the in-flight margin must not stay queued"
     );
+});
+
+// Tree walking is an optimisation over mining from the root, and the root always works. Every way it
+// can be unavailable has to end with a root job rather than with the pool stopping.
+test("parent selection falls back to the root", () => {
+    const computorId = "E".repeat(60);
+    const ROOT = [0, 0xffffffff];
+
+    // No operator seed: the pool cannot read any tree at all.
+    AntTreeManager.init("");
+    assert.equal(AntTreeManager.isEnabled(), false);
+    let parent = AntTreeManager.selectParent(computorId);
+    assert.deepEqual(
+        [parent.parentTick, parent.parentSolutionIndexInTick],
+        ROOT
+    );
+    assert.equal(parent.parentAnnHex, null);
+    assert.equal(parent.depth, 0);
+
+    // With a seed but nothing resolved yet - the normal state early in an epoch.
+    AntTreeManager.init("f".repeat(55));
+    assert.equal(AntTreeManager.isEnabled(), true);
+    parent = AntTreeManager.selectParent(computorId);
+    assert.deepEqual(
+        [parent.parentTick, parent.parentSolutionIndexInTick],
+        ROOT
+    );
+
+    // An unknown computor never has a tree.
+    parent = AntTreeManager.selectParent("Z".repeat(60));
+    assert.deepEqual(
+        [parent.parentTick, parent.parentSolutionIndexInTick],
+        ROOT
+    );
+
+    AntTreeManager.clear();
+    AntTreeManager.init("");
+});
+
+// A v2 worker only knows how to mine from the root. Handing it a job with a parent would have it
+// mine from the root anyway and report a score the pool recomputes differently, so it never gets one.
+test("a v2 worker is given a root view of a tree job", () => {
+    const treeJob = {
+        jobId: "job-1",
+        computorId: "F".repeat(60),
+        seed: "a".repeat(64),
+        anchorTick: 1000,
+        anchorDigest: "b".repeat(64),
+        threshold: 4200,
+        parentTick: 555,
+        parentSolutionIndexInTick: 7,
+        parentScore: 4595,
+        parentAnnHex: "cd".repeat(1728),
+        depth: 2,
+        createdAt: Date.now(),
+    };
+
+    const v3 = AntJobManager.effectiveJobFor({ supportsTreeJobs: true }, treeJob);
+    assert.equal(v3.parentTick, 555);
+    assert.equal(v3.parentAnnHex, treeJob.parentAnnHex);
+
+    const v2 = AntJobManager.effectiveJobFor({ supportsTreeJobs: false }, treeJob);
+    assert.equal(v2.parentTick, 0);
+    assert.equal(v2.parentSolutionIndexInTick, 0xffffffff);
+    assert.equal(v2.parentAnnHex, null);
+    assert.equal(v2.parentScore, 0xffffffff);
+    assert.equal(v2.depth, 1);
+    // Same job id, so the submit path still recognises what came back.
+    assert.equal(v2.jobId, treeJob.jobId);
+
+    // A root job is unchanged either way - there is no parent to strip.
+    const rootJob = { ...treeJob, parentTick: 0, parentSolutionIndexInTick: 0xffffffff, parentAnnHex: null };
+    assert.deepEqual(
+        AntJobManager.effectiveJobFor({ supportsTreeJobs: false }, rootJob),
+        rootJob
+    );
+});
+
+// The scorer must refuse a parent it does not hold rather than silently score against the root: a
+// claim the node cannot reproduce costs the computor its deposit.
+test("scoring refuses an unregistered parent", async () => {
+    addon.initLogger(() => {});
+    addon.clearAntParentAnn();
+
+    const seed = "8b12add89bc264e01038b61b784e0778a03cd3025e1faeedda6598f197ceccc0";
+    const anchor = "54ba8fded70f55d660977d169d6a2ab6d7711b11f2b49596fbab1d5bf968a961";
+    const id = "MSKFZNEKCTUIYBIJCMPGZFQYHHCDBVPLJHOVGFHFXCUDIVQQUQYLGZIGMXPN";
+    const nonce = "010532bbe90fa21b263946830cc53e8744e270cf6e944b1cf255e85ac74a7887";
+
+    const score = await new Promise((resolve) => {
+        addon.initVerifyThread(1, path.join(__dirname, "../data/bpp9000.task"), (res) =>
+            resolve(res.resultScore)
+        );
+        setTimeout(() => {
+            // Names a parent nothing ever registered.
+            addon.pushSolutionToVerifyQueue(seed, nonce, id, "unknownparent0000000000000000000", anchor, 1000, 999, 1);
+        }, 300);
+    });
+    addon.stopVerifyThread();
+
+    assert.equal(score, 0xffffffff, "an unknown parent must not produce a score");
 });
 
 test("verification refuses a missing BPP9000 task before starting", () => {

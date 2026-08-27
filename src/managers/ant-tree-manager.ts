@@ -1,0 +1,353 @@
+import LOG from "../utils/logger";
+import NodeManager from "./node-manager";
+import { AntIdentityTreeNode, AntOwnNode, AntParentChoice } from "../types/type";
+import {
+    ANT_ROOT_INDEX_IN_TICK,
+    ANT_ROOT_PARENT_SCORE,
+    ANT_ROOT_TICK,
+} from "../utils/bpp9000";
+import { ComputorIdManager } from "./computor-id-manger";
+import { ONE_SECOND } from "../consts/time";
+
+// Everything here is an optimisation over mining from the root, and the root always works. So every
+// failure - no operator key, a node that will not answer, an ANN we cannot confirm - resolves to
+// "mine from the root" rather than to an error. The pool must never stop mining because the tree is
+// unavailable.
+namespace AntTreeManager {
+    // A solution we broadcast, waiting to find out which tree node it became.
+    interface PendingSolution {
+        md5Hash: string;
+        computorId: string;
+        score: number;
+        anchorTick: number;
+        parentTick: number;
+        parentSolutionIndexInTick: number;
+        depth: number;
+        annHex: string;
+        resolveAttempts: number;
+    }
+
+    let nodesByComputor: Map<string, Map<string, AntOwnNode>> = new Map();
+    let pending: PendingSolution[] = [];
+
+    let operatorSeed = "";
+    // Consecutive query failures per computor. Tree reads are disabled after enough of them and
+    // retried later; mining continues from the root throughout.
+    let queryFailures: Map<string, number> = new Map();
+    const MAX_QUERY_FAILURES = 5;
+    // Give up matching a solution to a tree node after this many polls. It was almost certainly
+    // rejected - most likely the score did not reproduce on the node.
+    const MAX_RESOLVE_ATTEMPTS = 6;
+    // 1-in-N rounds branch from a random node instead of the best one, so the search does not
+    // descend a single basin forever.
+    const EXPLORE_ONE_IN = 8;
+
+    export function init(seed: string) {
+        operatorSeed = seed || "";
+        if (!isEnabled()) {
+            LOG(
+                "warning",
+                "OPERATOR_SEED is not set: the pool cannot read its identity trees and will mine " +
+                    "depth-1 children from the root only"
+            );
+        }
+    }
+
+    // Tree walking needs an operator key the node accepts. Without one the pool is not broken, just
+    // limited to depth 1.
+    export function isEnabled() {
+        return operatorSeed.length === 55;
+    }
+
+    function refKey(tick: number, index: number) {
+        return `${tick}:${index}`;
+    }
+
+    function nodesOf(computorId: string) {
+        let nodes = nodesByComputor.get(computorId);
+        if (!nodes) {
+            nodes = new Map();
+            nodesByComputor.set(computorId, nodes);
+        }
+        return nodes;
+    }
+
+    // Called once a solution has been broadcast. The network it evolved is what a child of it would
+    // inherit, so it is taken from the scorer now and held until the node tells us the solution's ref.
+    export function notePendingSolution(solution: {
+        md5Hash: string;
+        computorId: string;
+        resultScore: number;
+        anchorTick: number;
+        parentTick: number;
+        parentSolutionIndexInTick: number;
+    }) {
+        if (!isEnabled()) return;
+
+        const annHex = NodeManager.takeAntAnn(solution.md5Hash);
+        if (!annHex) return;
+
+        const parent = nodesOf(solution.computorId).get(
+            refKey(solution.parentTick, solution.parentSolutionIndexInTick)
+        );
+
+        pending.push({
+            md5Hash: solution.md5Hash,
+            computorId: solution.computorId,
+            score: solution.resultScore,
+            anchorTick: solution.anchorTick,
+            parentTick: solution.parentTick,
+            parentSolutionIndexInTick: solution.parentSolutionIndexInTick,
+            depth: (parent?.depth ?? 0) + 1,
+            annHex,
+            resolveAttempts: 0,
+        });
+    }
+
+    // The listing carries no nonce and no pubkey, so a submission is matched on the fields it does
+    // carry. Those are not unique in principle: two solutions with the same score on the same parent
+    // and anchor are indistinguishable here, and attaching to the wrong one would mean mining
+    // children off a network the node does not have. Ambiguous matches are therefore left unresolved
+    // rather than guessed, and the ANN check below is what confirms an unambiguous one.
+    function findMatches(
+        entry: PendingSolution,
+        listing: AntIdentityTreeNode[]
+    ): AntIdentityTreeNode[] {
+        return listing.filter(
+            (node) =>
+                node.score === entry.score &&
+                node.anchorTick === entry.anchorTick &&
+                node.depth === entry.depth &&
+                node.parentTick === entry.parentTick &&
+                node.parentSolutionIndexInTick ===
+                    entry.parentSolutionIndexInTick
+        );
+    }
+
+    async function resolveFor(computorId: string, ip: string) {
+        const listing = await NodeManager.getAntIdentityTree(
+            ip,
+            computorId,
+            operatorSeed
+        );
+
+        if (!listing) {
+            const failures = (queryFailures.get(computorId) || 0) + 1;
+            queryFailures.set(computorId, failures);
+            if (failures === MAX_QUERY_FAILURES) {
+                LOG(
+                    "warning",
+                    `identity tree unreadable for ${computorId} after ${failures} tries ` +
+                        `(operator key not accepted?); mining from the root for now`
+                );
+            }
+            return;
+        }
+        queryFailures.set(computorId, 0);
+
+        const nodes = nodesOf(computorId);
+        const known = new Set(
+            [...nodes.values()].map((n) =>
+                refKey(n.selfTick, n.selfSolutionIndexInTick)
+            )
+        );
+
+        const stillPending: PendingSolution[] = [];
+        for (const entry of pending) {
+            if (entry.computorId !== computorId) {
+                stillPending.push(entry);
+                continue;
+            }
+
+            const matches = findMatches(entry, listing).filter(
+                (node) =>
+                    !known.has(refKey(node.selfTick, node.selfSolutionIndexInTick))
+            );
+
+            if (matches.length !== 1) {
+                entry.resolveAttempts++;
+                if (matches.length > 1) {
+                    LOG(
+                        "warning",
+                        `solution ${entry.md5Hash} matches ${matches.length} tree nodes; ` +
+                            `leaving it unresolved rather than risk extending the wrong one`
+                    );
+                }
+                if (entry.resolveAttempts < MAX_RESOLVE_ATTEMPTS) {
+                    stillPending.push(entry);
+                } else {
+                    LOG(
+                        "warning",
+                        `solution ${entry.md5Hash} (score ${entry.score}, anchor ${entry.anchorTick}) ` +
+                            `never appeared on chain; giving up on it`
+                    );
+                }
+                continue;
+            }
+
+            const match = matches[0];
+            const node: AntOwnNode = {
+                selfTick: match.selfTick,
+                selfSolutionIndexInTick: match.selfSolutionIndexInTick,
+                parentTick: match.parentTick,
+                parentSolutionIndexInTick: match.parentSolutionIndexInTick,
+                score: match.score,
+                depth: match.depth,
+                childCount: match.childCount,
+                anchorTick: match.anchorTick,
+                annHex: entry.annHex,
+                lutChecked: false,
+                lutMismatch: false,
+            };
+            nodes.set(refKey(node.selfTick, node.selfSolutionIndexInTick), node);
+            known.add(refKey(node.selfTick, node.selfSolutionIndexInTick));
+
+            // Registering it is what lets the scorer verify a child against it later.
+            NodeManager.registerAntParentAnn(
+                node.selfTick,
+                node.selfSolutionIndexInTick,
+                node.annHex
+            );
+
+            LOG(
+                "node",
+                `solution accepted: ${computorId.slice(0, 8)}… depth ${node.depth} ` +
+                    `score ${node.score} ref ${node.selfTick}:${node.selfSolutionIndexInTick}`
+            );
+        }
+        pending = stillPending;
+
+        // Child counts move as others extend our nodes, and a full parent takes no more children.
+        for (const entry of listing) {
+            const node = nodes.get(
+                refKey(entry.selfTick, entry.selfSolutionIndexInTick)
+            );
+            if (node) node.childCount = entry.childCount;
+        }
+    }
+
+    // Confirms the network we hold for a node is the one the node recorded. A child mined from a
+    // wrong local copy scores differently on chain: wasted work and a forfeited deposit every time.
+    // One fetch per accepted solution, once.
+    async function verifyLut(computorId: string, ip: string) {
+        for (const node of nodesOf(computorId).values()) {
+            if (node.lutChecked) continue;
+
+            const stored = await NodeManager.getAntParentAnn(
+                ip,
+                node.selfTick,
+                node.selfSolutionIndexInTick,
+                operatorSeed
+            );
+            if (!stored) return; // node did not answer; try again next round
+
+            node.lutChecked = true;
+            if (stored.toLowerCase() !== node.annHex.toLowerCase()) {
+                node.lutMismatch = true;
+                LOG(
+                    "warning",
+                    `LUT mismatch on ${node.selfTick}:${node.selfSolutionIndexInTick}; ` +
+                        `excluded from parent selection`
+                );
+            }
+        }
+    }
+
+    // The parent the next job should extend. Falls back to the root whenever the tree cannot supply
+    // a usable node, which is the normal case early in an epoch.
+    export function selectParent(computorId: string): AntParentChoice {
+        const root: AntParentChoice = {
+            parentTick: ANT_ROOT_TICK,
+            parentSolutionIndexInTick: ANT_ROOT_INDEX_IN_TICK,
+            parentScore: ANT_ROOT_PARENT_SCORE,
+            parentAnnHex: null,
+            depth: 0,
+        };
+        if (!isEnabled()) return root;
+
+        const cap = NodeManager.antContext?.maxChildrenPerParent ?? 0;
+        const usable = [...nodesOf(computorId).values()].filter(
+            (node) =>
+                !node.lutMismatch &&
+                node.annHex &&
+                (cap === 0 || node.childCount < cap)
+        );
+        if (!usable.length) return root;
+
+        // Mostly descend the best branch; occasionally jump elsewhere so one basin cannot trap the
+        // whole search.
+        const explore = Math.floor(Math.random() * EXPLORE_ONE_IN) === 0;
+        const chosen = explore
+            ? usable[Math.floor(Math.random() * usable.length)]
+            : usable.reduce((best, node) =>
+                  node.score < best.score ? node : best
+              );
+
+        return {
+            parentTick: chosen.selfTick,
+            parentSolutionIndexInTick: chosen.selfSolutionIndexInTick,
+            parentScore: chosen.score,
+            parentAnnHex: chosen.annHex,
+            depth: chosen.depth,
+        };
+    }
+
+    export function clear() {
+        nodesByComputor.clear();
+        pending = [];
+        queryFailures.clear();
+        NodeManager.clearAntParentAnn();
+    }
+
+    export function toJson() {
+        const out: Record<string, any> = {};
+        for (const [computorId, nodes] of nodesByComputor) {
+            const all = [...nodes.values()];
+            out[computorId] = {
+                nodes: all.length,
+                bestScore: all.length
+                    ? Math.min(...all.map((n) => n.score))
+                    : null,
+                maxDepth: all.length ? Math.max(...all.map((n) => n.depth)) : 0,
+                mismatched: all.filter((n) => n.lutMismatch).length,
+            };
+        }
+        return {
+            enabled: isEnabled(),
+            pending: pending.length,
+            computors: out,
+        };
+    }
+
+    export function watch() {
+        if (!isEnabled()) return;
+
+        let isProcessing = false;
+        setInterval(async () => {
+            if (isProcessing) return;
+            isProcessing = true;
+            try {
+                const ip = await NodeManager.getRandomIpFromList();
+                if (!ip) return;
+
+                for (const computorId of ComputorIdManager.getMiningIds()) {
+                    if (
+                        (queryFailures.get(computorId) || 0) >=
+                        MAX_QUERY_FAILURES
+                    ) {
+                        // Retried on the next epoch or after a restart; the root keeps working.
+                        continue;
+                    }
+                    await resolveFor(computorId, ip);
+                    await verifyLut(computorId, ip);
+                }
+            } catch (e: any) {
+                LOG("error", "AntTreeManager.watch: " + e.message);
+            } finally {
+                isProcessing = false;
+            }
+        }, ONE_SECOND * 10);
+    }
+}
+
+export default AntTreeManager;

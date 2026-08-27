@@ -6,6 +6,9 @@ export type QatumSocket = net.Socket & {
     computorId: string;
     wallet: string;
     worker: string;
+    // Whether this client can inherit a parent network (protocol v3). A v2 client only knows how to
+    // mine from the root, so it is given root jobs rather than work it would score wrongly.
+    supportsTreeJobs: boolean;
 };
 
 export interface ClusterData {
@@ -248,6 +251,38 @@ export interface AntAnchor {
     digest: string;
 }
 
+// One node of a computor's tree, as the node reports it. There is deliberately no nonce or pubkey
+// here: the listing identifies a node by where it sits, not by what produced it.
+export interface AntIdentityTreeNode {
+    selfTick: number;
+    selfSolutionIndexInTick: number;
+    parentTick: number;
+    parentSolutionIndexInTick: number;
+    score: number;
+    childCount: number;
+    anchorTick: number;
+    depth: number;
+}
+
+// One of our own accepted solutions, plus the network it evolved - which is what a child of it
+// inherits, and the reason we do not have to fetch ANNs back to keep mining deeper.
+export interface AntOwnNode extends AntIdentityTreeNode {
+    annHex: string;
+    // Whether the node's stored ANN has been compared against ours, and whether it disagreed.
+    lutChecked: boolean;
+    lutMismatch: boolean;
+}
+
+// What the next job should extend. parentAnnHex is null for the virtual root, which every worker
+// derives locally.
+export interface AntParentChoice {
+    parentTick: number;
+    parentSolutionIndexInTick: number;
+    parentScore: number;
+    parentAnnHex: string | null;
+    depth: number;
+}
+
 // One unit of work handed to a worker. Phase 1 always points at the virtual root, so no parent ANN
 // needs to cross the wire; phase 2 adds parentAnnHex here.
 export interface AntJob {
@@ -260,6 +295,9 @@ export interface AntJob {
     parentTick: number;
     parentSolutionIndexInTick: number;
     parentScore: number;
+    // The parent's network, 1728 bytes as hex. Null for the root, which the worker derives itself.
+    parentAnnHex: string | null;
+    depth: number;
     createdAt: number;
 }
 
@@ -278,7 +316,21 @@ export interface SystemStatusApi {
     antTaskMismatch: boolean;
     currentAnchor: AntAnchor | null;
     canMineAnt: boolean;
-    currentJob: AntJob | null;
+    // Tree-walking state. `enabled` false means no operator key, so the pool mines depth-1 children
+    // from the root only - which is a working mode, not a fault.
+    antTree: {
+        enabled: boolean;
+        pending: number;
+        computors: Record<
+            string,
+            {
+                nodes: number;
+                bestScore: number | null;
+                maxDepth: number;
+                mismatched: number;
+            }
+        >;
+    };
 }
 
 export type PaymentDbState = "all" | "unpaid" | "paid";

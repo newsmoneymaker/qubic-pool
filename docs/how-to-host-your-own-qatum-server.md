@@ -48,6 +48,11 @@ CLUSTER_PORT = 3002
 NODE_IPS = "0.0.0.0,127.0.0.1" # qubic nodes ip, should add 4 ips with highest ticks in https://app.qubic.li/network/live
 SECRET_SEED = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" # qubic secret seed used to submit solution (must has at least 1 billion qubic) and pay reward for miners
 
+# Optional. Signs the identity-tree reads that let the pool extend its own accepted solutions
+# instead of restarting from the root every time. Without it the pool still mines, at depth 1 only.
+# It must be the operator key configured on the nodes in NODE_IPS.
+OPERATOR_SEED = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
 # BPP9000 scores are error counts: lower is better, and a solution passes when score <= threshold.
 # So a HIGHER difficulty number is an EASIER target.
 # POOL equal to NET --> Solo Mode
@@ -110,8 +115,23 @@ It prints the epoch threshold and freshness window, whether the node's canonical
 `data/bpp9000.task`, and whether an anchor can be resolved — the three things that have to hold
 before a solution is worth mining.
 
-Miners must speak Qatum protocol v2 (see `how-to-interact-with-qatum.md`). Older clients are refused:
-the network drops the solutions they can build, so there is nothing for them to mine.
+##### Tree mining vs root mining
+
+Ant colony rewards depth: an accepted solution can be extended, and the child inherits its parent's
+evolved network, so each level starts from a better place than the last. The epoch ranks each
+identity by its single best score, so a pool that only ever mines depth-1 children is re-rolling from
+scratch while others descend.
+
+Extending requires reading your own identity tree, which is operator-signed - hence `OPERATOR_SEED`.
+Everything about it is optional and falls back to root mining: no operator seed, a node that will not
+answer, a solution that never appears on chain, or a stored network that disagrees with ours all end
+with the pool mining depth-1 children instead of stopping. `GET /status` reports `antTree.enabled`
+and, per computor, how many nodes are resolved and how deep they go.
+
+Miners must speak Qatum protocol v2 or v3 (see `how-to-interact-with-qatum.md`). A v3 client can
+inherit a parent network and mine deeper; a v2 client is still served but only ever gets root jobs,
+because a worker that ignored the parent would produce a score the pool recomputes differently.
+v1 clients are refused: the network drops the solutions they can build.
 
 # Frontend
 

@@ -4,9 +4,12 @@ import { AntJob } from "../types/type";
 namespace QatumEvents {
     export const DELIMITER = "\n";
 
-    // Ant colony changed both the job and the submit shape, and the network no longer accepts the
-    // solutions a v1 client can produce, so v1 clients are refused rather than supported in parallel.
-    export const PROTOCOL_VERSION = 2;
+    // v3 clients can inherit a parent network and mine deeper in the tree. v2 clients only know how
+    // to mine from the root; they are still served, just never given a job with a parent, because a
+    // worker that ignored parentAnnHex would produce a score the pool recomputes differently.
+    // v1 is refused outright: the network drops the solutions it can build.
+    export const PROTOCOL_VERSION = 3;
+    export const PROTOCOL_VERSION_ROOT_ONLY = 2;
 
     export const eventsId = {
         SUBSCRIBE: 1,
@@ -47,6 +50,8 @@ namespace QatumEvents {
             parentTick: job.parentTick,
             parentSolutionIndexInTick: job.parentSolutionIndexInTick,
             parentScore: job.parentScore,
+            parentAnnHex: job.parentAnnHex,
+            depth: job.depth,
         };
         return JSON.stringify(packet) + DELIMITER;
     }

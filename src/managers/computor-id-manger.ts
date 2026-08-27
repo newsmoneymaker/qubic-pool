@@ -279,6 +279,13 @@ export namespace ComputorIdManager {
         };
     }
 
+    // The ids currently mining, which is the set whose trees are worth reading.
+    export function getMiningIds() {
+        return Object.keys(computorIdMap).filter(
+            (id) => computorIdMap[id].mining
+        );
+    }
+
     export function getMiningConfig() {
         return miningConfig;
     }

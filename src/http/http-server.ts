@@ -17,7 +17,7 @@ import ApiData from "../utils/qli-apis/global-data";
 import { ClusterSocketManager } from "../verification-cluster/cluster-socket-manager";
 import jwt from "jsonwebtoken";
 import Explorer from "../utils/explorer";
-import AntJobManager from "../managers/ant-job-manager";
+import AntTreeManager from "../managers/ant-tree-manager";
 import { BPP9000_MAX_SCORE } from "../utils/bpp9000";
 
 namespace HttpServer {
@@ -69,7 +69,7 @@ namespace HttpServer {
                 antTaskMismatch: NodeManager.antTaskMismatch,
                 currentAnchor: NodeManager.currentAnchor,
                 canMineAnt: NodeManager.canMineAnt(),
-                currentJob: AntJobManager.getCurrentJob(),
+                antTree: AntTreeManager.toJson(),
             });
         });
 

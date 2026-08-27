@@ -907,6 +907,153 @@ struct Socket
         signData(operatorSeed, (const uint8_t *)payload, payloadSize, signature);
     }
 
+    // Pages one identity's tree. Operator-signed. Appends to `nodes`; `nextIndex` is the cursor for
+    // the following call and 0 when the listing is exhausted.
+    //
+    // Returns false when the node does not answer or refuses the signature - which is a normal
+    // outcome, not an error: a pool without an operator key on this node simply cannot walk the tree
+    // and falls back to mining from the root.
+    bool getAntIdentityTree(const unsigned char *pubkey, unsigned int fromIndex,
+                            const char *operatorSeed,
+                            std::vector<AntIdentityTreeNode> &nodes, unsigned int &nextIndex)
+    {
+        nextIndex = 0;
+
+        struct
+        {
+            RequestResponseHeader header;
+            RequestAntIdentityTree request;
+            unsigned char signature[SIGNATURE_SIZE];
+        } packet;
+        packet.header.checkAndSetSize(sizeof(packet));
+        packet.header.randomizeDejavu();
+        packet.header.setType(REQUEST_ANT_IDENTITY_TREE);
+
+        memcpy(packet.request.pubkey, pubkey, 32);
+        packet.request.fromIndex = fromIndex;
+        packet.request.padding = 0;
+        signRequestPayload(&packet.request, sizeof(RequestAntIdentityTree), operatorSeed, packet.signature);
+
+        if (!sendData((uint8_t *)&packet, packet.header.size()))
+        {
+            return false;
+        }
+
+        std::vector<uint8_t> buffer;
+        if (!receiveDataAll(buffer))
+        {
+            return false;
+        }
+
+        uint8_t *data = buffer.data();
+        int recvByte = (int)buffer.size();
+        int ptr = 0;
+        while (ptr + (int)sizeof(RequestResponseHeader) <= recvByte)
+        {
+            auto header = (RequestResponseHeader *)(data + ptr);
+            if (header->size() < sizeof(RequestResponseHeader) || ptr + (int)header->size() > recvByte)
+            {
+                break;
+            }
+            if (header->type() == RESPOND_ANT_IDENTITY_TREE)
+            {
+                const unsigned int payloadSize = header->size() - (unsigned int)sizeof(RequestResponseHeader);
+                if (payloadSize < sizeof(RespondAntIdentityTreeHeader))
+                {
+                    return false;
+                }
+                auto respHeader = (RespondAntIdentityTreeHeader *)(data + ptr + sizeof(RequestResponseHeader));
+                // itemSize is sent so the reader can reject a layout it does not understand rather
+                // than misparse it into plausible-looking refs.
+                if (respHeader->itemSize != sizeof(AntIdentityTreeNode))
+                {
+                    return false;
+                }
+                const unsigned long long needed =
+                    sizeof(RespondAntIdentityTreeHeader) +
+                    (unsigned long long)respHeader->count * sizeof(AntIdentityTreeNode);
+                if (payloadSize < needed)
+                {
+                    return false;
+                }
+
+                auto items = (AntIdentityTreeNode *)((unsigned char *)respHeader + sizeof(RespondAntIdentityTreeHeader));
+                for (unsigned int i = 0; i < respHeader->count; i++)
+                {
+                    nodes.push_back(items[i]);
+                }
+                nextIndex = respHeader->nextIndex;
+                return true;
+            }
+            ptr += header->size();
+        }
+        return false;
+    }
+
+    // Fetches one stored node's canonical ANN. Operator-signed.
+    // Returns 1 with `outAnn` filled, 0 when the node answered without a usable ANN (not found, or
+    // the ref is the virtual root, which is never stored), -1 on a network/signature failure.
+    int getAntParentAnn(unsigned int refTick, unsigned int refSolutionIndexInTick,
+                        const char *operatorSeed, unsigned char *outAnn, unsigned int annCapacity)
+    {
+        struct
+        {
+            RequestResponseHeader header;
+            RequestAntParentAnn request;
+            unsigned char signature[SIGNATURE_SIZE];
+        } packet;
+        packet.header.checkAndSetSize(sizeof(packet));
+        packet.header.randomizeDejavu();
+        packet.header.setType(REQUEST_ANT_PARENT_ANN);
+
+        packet.request.parentRefTick = refTick;
+        packet.request.parentRefSolutionIndexInTick = refSolutionIndexInTick;
+        signRequestPayload(&packet.request, sizeof(RequestAntParentAnn), operatorSeed, packet.signature);
+
+        if (!sendData((uint8_t *)&packet, packet.header.size()))
+        {
+            return -1;
+        }
+
+        std::vector<uint8_t> buffer;
+        if (!receiveDataAll(buffer))
+        {
+            return -1;
+        }
+
+        uint8_t *data = buffer.data();
+        int recvByte = (int)buffer.size();
+        int ptr = 0;
+        while (ptr + (int)sizeof(RequestResponseHeader) <= recvByte)
+        {
+            auto header = (RequestResponseHeader *)(data + ptr);
+            if (header->size() < sizeof(RequestResponseHeader) || ptr + (int)header->size() > recvByte)
+            {
+                break;
+            }
+            if (header->type() == RESPOND_ANT_PARENT_ANN)
+            {
+                const unsigned int payloadSize = header->size() - (unsigned int)sizeof(RequestResponseHeader);
+                if (payloadSize < sizeof(RespondAntParentAnnHeader))
+                {
+                    return -1;
+                }
+                auto respHeader = (RespondAntParentAnnHeader *)(data + ptr + sizeof(RequestResponseHeader));
+                if (respHeader->status != ANT_PARENT_ANN_STATUS_OK ||
+                    respHeader->annSizeBytes != annCapacity ||
+                    payloadSize < sizeof(RespondAntParentAnnHeader) + respHeader->annSizeBytes)
+                {
+                    return 0;
+                }
+                memcpy(outAnn, (unsigned char *)respHeader + sizeof(RespondAntParentAnnHeader),
+                       respHeader->annSizeBytes);
+                return 1;
+            }
+            ptr += header->size();
+        }
+        return -1;
+    }
+
     // Walks back from `fromTick` until a tick that actually carries an anchor. Runs on ONE socket:
     // every probe of an empty tick ends in an END_RESPONSE that costs a full receive timeout, so
     // reconnecting per tick would turn a run of empty ticks into a minutes-long stall.

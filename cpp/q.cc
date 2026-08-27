@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <atomic>
 #include <vector>
+#include <map>
+#include <deque>
+#include <mutex>
+#include <string>
 #include "network.hpp"
 #include "helper.hpp"
 #include "keyUtils.hpp"
@@ -117,11 +121,49 @@ bool loadBpp9000Task(const string &path, string &error)
     return true;
 }
 
+typedef score_engine::ScoreBpp9000T::ANN AntAnn;
+// The ANN is the canonical wire form already: core stores LUT rows densely by updated-neuron
+// position, which is exactly what the node serves and expects.
+static constexpr unsigned int ANT_ANN_BYTES = sizeof(AntAnn);
+
+// Networks the verify threads evolved, keyed by the solution's md5Hash. Only the ones the pool
+// decides to submit are ever taken out; the rest are evicted, so this does not grow with share rate.
+static std::mutex antAnnMutex;
+static std::map<std::string, AntAnn> antPendingAnn;
+static std::deque<std::string> antPendingOrder;
+// A few thousand ANNs is a couple of MB. The cap only matters if TS stops taking them.
+static const size_t ANT_PENDING_ANN_LIMIT = 4096;
+
+// Parents currently available to score against, keyed by "tick:index". Set by the pool when it hands
+// out a job. The root is not in here - it is derived per identity instead.
+static std::map<std::string, AntAnn> antParentAnn;
+
+static string antRefKey(unsigned int tick, unsigned int index)
+{
+    return to_string(tick) + ":" + to_string(index);
+}
+
+static void antStorePendingAnn(const string &md5Hash, const AntAnn &ann)
+{
+    std::lock_guard<std::mutex> guard(antAnnMutex);
+    if (antPendingAnn.find(md5Hash) == antPendingAnn.end())
+    {
+        antPendingOrder.push_back(md5Hash);
+    }
+    antPendingAnn[md5Hash] = ann;
+
+    while (antPendingOrder.size() > ANT_PENDING_ANN_LIMIT)
+    {
+        antPendingAnn.erase(antPendingOrder.front());
+        antPendingOrder.pop_front();
+    }
+}
+
 void VerifySolutionThread(SolutionQueue *solutionQueue, ScoreFunctionType *score, unsigned long long threadId)
 {
-    // The evolved child network of the last scored solution. Phase 1 discards it; phase 2 keeps it
-    // as the local tree node so a child can branch from it without refetching.
-    score_engine::ScoreBpp9000T::ANN antChildAnnScratch;
+    // The evolved child network of the solution being scored. Retained per solution so an accepted
+    // one can be extended later without fetching its ANN back from the node.
+    AntAnn antChildAnnScratch;
 
     score->initMemory();
     if (!score->loadTask(bpp9000Topology, bpp9000Data))
@@ -160,21 +202,45 @@ void VerifySolutionThread(SolutionQueue *solutionQueue, ScoreFunctionType *score
                 // The random2 pool is still seeded from the epoch spectrum digest - unchanged.
                 score->initMiningData(seed256);
 
-                // Phase 1 mines depth-1 children only, so the parent is always the identity's
-                // virtual root and nullptr tells the scorer to derive it. Phase 2 passes the
-                // fetched/remembered parent ANN here instead.
-                const score_engine::ScoreBpp9000T::ANN *parentAnn = nullptr;
+                // nullptr means "derive this identity's virtual root": a depth-1 child. Any other
+                // parent must have had its ANN registered by the pool first - scoring against the
+                // wrong parent produces a claim the node cannot reproduce, which costs a deposit.
+                const AntAnn *parentAnn = nullptr;
+                AntAnn parentCopy;
+                bool parentKnown = true;
+
                 if (solution.parentTick != ANT_ROOT_TICK ||
                     solution.parentSolutionIndexInTick != ANT_ROOT_INDEX_IN_TICK)
                 {
-                    // A non-root parent needs its ANN, which phase 1 never carries. Refuse rather
-                    // than score against the wrong parent and forfeit the computor's deposit.
-                    log("error", "ant solution names a non-root parent; parent ANN not available");
+                    std::lock_guard<std::mutex> guard(antAnnMutex);
+                    auto it = antParentAnn.find(
+                        antRefKey(solution.parentTick, solution.parentSolutionIndexInTick));
+                    if (it == antParentAnn.end())
+                    {
+                        parentKnown = false;
+                    }
+                    else
+                    {
+                        parentCopy = it->second;
+                        parentAnn = &parentCopy;
+                    }
+                }
+
+                if (!parentKnown)
+                {
+                    log("error", "ant solution names a parent whose ANN is not registered");
                 }
                 else
                 {
                     resultScore = score->computeAntChildScore(
                         0, parentAnn, computorPublicKey, nonce256, anchorDigest256, antChildAnnScratch);
+
+                    // The evolved network is what a child of THIS solution would inherit. Kept only
+                    // until the pool either takes it (to extend it) or it ages out.
+                    if (resultScore != score_engine::INVALID_SCORE_VALUE)
+                    {
+                        antStorePendingAnn(md5Hash, antChildAnnScratch);
+                    }
                 }
             }
             tsfn.BlockingCall([resultScore, md5Hash, selectedAlgo](Napi::Env env, Napi::Function jsCallback)
@@ -370,6 +436,132 @@ private:
     string ip;
     RespondAntEpochContext context;
     bool isOk = false;
+};
+
+// Pages one identity's tree. Operator-signed, so it only works against a node the pool operates; a
+// failure here is expected rather than exceptional and simply leaves the pool mining from the root.
+class AntIdentityTreeWorker : public AsyncWorker
+{
+public:
+    AntIdentityTreeWorker(Function &callback, string ip, string computorId, string operatorSeed)
+        : AsyncWorker(callback), ip(ip), computorId(computorId), operatorSeed(operatorSeed) {}
+
+    ~AntIdentityTreeWorker() {}
+
+    void Execute() override
+    {
+        unsigned char pubkey[32];
+        if (!getPublicKeyFromIdentity((const unsigned char *)computorId.c_str(), pubkey))
+        {
+            return;
+        }
+
+        Socket sock;
+        if (sock.connect(ip.c_str(), PORT) == -1)
+        {
+            return;
+        }
+
+        // Paged over one connection: a tree of any size is many round trips, and reconnecting per
+        // page would multiply the cost by the receive timeout each time.
+        unsigned int fromIndex = 0;
+        unsigned int pages = 0;
+        do
+        {
+            unsigned int nextIndex = 0;
+            if (!sock.getAntIdentityTree(pubkey, fromIndex, operatorSeed.c_str(), nodes, nextIndex))
+            {
+                sock.close();
+                return;
+            }
+            fromIndex = nextIndex;
+        } while (fromIndex != 0 && ++pages < MAX_TREE_PAGES);
+
+        sock.close();
+        isOk = true;
+    }
+
+    void OnOK() override
+    {
+        HandleScope scope(Env());
+        if (!isOk)
+        {
+            Callback().Call({Env().Null()});
+            return;
+        }
+
+        Array arr = Array::New(Env(), nodes.size());
+        for (size_t i = 0; i < nodes.size(); i++)
+        {
+            Object obj = Object::New(Env());
+            obj.Set("selfTick", Number::New(Env(), nodes[i].selfTick));
+            obj.Set("selfSolutionIndexInTick", Number::New(Env(), nodes[i].selfSolutionIndexInTick));
+            obj.Set("parentTick", Number::New(Env(), nodes[i].parentTick));
+            obj.Set("parentSolutionIndexInTick", Number::New(Env(), nodes[i].parentSolutionIndexInTick));
+            obj.Set("score", Number::New(Env(), nodes[i].score));
+            obj.Set("childCount", Number::New(Env(), nodes[i].childCount));
+            obj.Set("anchorTick", Number::New(Env(), nodes[i].anchorTick));
+            obj.Set("depth", Number::New(Env(), nodes[i].depth));
+            arr.Set((uint32_t)i, obj);
+        }
+        Callback().Call({arr});
+    }
+
+private:
+    // A tree far larger than this means something is wrong; stop rather than page forever.
+    static const unsigned int MAX_TREE_PAGES = 512;
+    string ip;
+    string computorId;
+    string operatorSeed;
+    std::vector<AntIdentityTreeNode> nodes;
+    bool isOk = false;
+};
+
+// Fetches one node's stored ANN back from the node. Used to confirm the network we hold for a
+// solution is the one the node recorded - a child mined from a wrong local copy scores differently
+// on chain, wasting the work and the deposit.
+class AntParentAnnWorker : public AsyncWorker
+{
+public:
+    AntParentAnnWorker(Function &callback, string ip, unsigned int tick, unsigned int index,
+                       string operatorSeed)
+        : AsyncWorker(callback), ip(ip), tick(tick), index(index), operatorSeed(operatorSeed) {}
+
+    ~AntParentAnnWorker() {}
+
+    void Execute() override
+    {
+        Socket sock;
+        if (sock.connect(ip.c_str(), PORT) == -1)
+        {
+            return;
+        }
+        result = sock.getAntParentAnn(tick, index, operatorSeed.c_str(), ann, ANT_ANN_BYTES);
+        sock.close();
+    }
+
+    void OnOK() override
+    {
+        HandleScope scope(Env());
+        if (result != 1)
+        {
+            Callback().Call({Env().Null()});
+            return;
+        }
+
+        std::vector<char> hex(ANT_ANN_BYTES * 2 + 1);
+        hex[ANT_ANN_BYTES * 2] = '\0';
+        byteToHex(ann, hex.data(), ANT_ANN_BYTES);
+        Callback().Call({String::New(Env(), hex.data())});
+    }
+
+private:
+    string ip;
+    unsigned int tick;
+    unsigned int index;
+    string operatorSeed;
+    unsigned char ann[ANT_ANN_BYTES];
+    int result = -1;
 };
 
 // Finds the newest tick at or below `fromTick` that carries an anchor. Empty ticks carry none at
@@ -641,6 +833,90 @@ Napi::Value getAntEpochContext(const Napi::CallbackInfo &info)
     return info.Env().Undefined();
 }
 
+// Hands the pool the network a verified solution evolved, so it can be registered as a parent if the
+// solution is accepted. Removes it from the pending store: the pool owns it from here.
+Napi::Value takeAntAnn(const Napi::CallbackInfo &info)
+{
+    string md5Hash = info[0].As<Napi::String>().Utf8Value();
+
+    std::lock_guard<std::mutex> guard(antAnnMutex);
+    auto it = antPendingAnn.find(md5Hash);
+    if (it == antPendingAnn.end())
+    {
+        return info.Env().Null();
+    }
+
+    std::vector<char> hex(ANT_ANN_BYTES * 2 + 1);
+    hex[ANT_ANN_BYTES * 2] = '\0';
+    byteToHex((const unsigned char *)&it->second, hex.data(), ANT_ANN_BYTES);
+
+    antPendingAnn.erase(it);
+    for (auto orderIt = antPendingOrder.begin(); orderIt != antPendingOrder.end(); ++orderIt)
+    {
+        if (*orderIt == md5Hash)
+        {
+            antPendingOrder.erase(orderIt);
+            break;
+        }
+    }
+    return Napi::String::New(info.Env(), hex.data());
+}
+
+// Registers a network as an extendable parent under its on-chain ref. Verification refuses to score
+// a child whose parent is not registered, so this is what makes depth > 1 possible at all.
+Napi::Value registerAntParentAnn(const Napi::CallbackInfo &info)
+{
+    unsigned int tick = info[0].As<Napi::Number>().Uint32Value();
+    unsigned int index = info[1].As<Napi::Number>().Uint32Value();
+    string annHex = info[2].As<Napi::String>().Utf8Value();
+
+    if (annHex.length() != ANT_ANN_BYTES * 2)
+    {
+        Napi::Error::New(info.Env(), "Invalid ANN length").ThrowAsJavaScriptException();
+        return Napi::Boolean::New(info.Env(), false);
+    }
+
+    AntAnn ann;
+    hexToByte(annHex.c_str(), (unsigned char *)&ann, ANT_ANN_BYTES);
+
+    std::lock_guard<std::mutex> guard(antAnnMutex);
+    antParentAnn[antRefKey(tick, index)] = ann;
+    return Napi::Boolean::New(info.Env(), true);
+}
+
+// Drops registered parents. Called on an epoch change, when every tree resets.
+Napi::Value clearAntParentAnn(const Napi::CallbackInfo &info)
+{
+    std::lock_guard<std::mutex> guard(antAnnMutex);
+    antParentAnn.clear();
+    antPendingAnn.clear();
+    antPendingOrder.clear();
+    return info.Env().Undefined();
+}
+
+Napi::Value getAntIdentityTree(const Napi::CallbackInfo &info)
+{
+    string ip = info[0].As<Napi::String>().Utf8Value();
+    string computorId = info[1].As<Napi::String>().Utf8Value();
+    string operatorSeed = info[2].As<Napi::String>().Utf8Value();
+    Function cb = info[3].As<Function>();
+    AntIdentityTreeWorker *wk = new AntIdentityTreeWorker(cb, ip, computorId, operatorSeed);
+    wk->Queue();
+    return info.Env().Undefined();
+}
+
+Napi::Value getAntParentAnn(const Napi::CallbackInfo &info)
+{
+    string ip = info[0].As<Napi::String>().Utf8Value();
+    unsigned int tick = info[1].As<Napi::Number>().Uint32Value();
+    unsigned int index = info[2].As<Napi::Number>().Uint32Value();
+    string operatorSeed = info[3].As<Napi::String>().Utf8Value();
+    Function cb = info[4].As<Function>();
+    AntParentAnnWorker *wk = new AntParentAnnWorker(cb, ip, tick, index, operatorSeed);
+    wk->Queue();
+    return info.Env().Undefined();
+}
+
 Napi::Value resolveAntAnchor(const Napi::CallbackInfo &info)
 {
     string ip = info[0].As<Napi::String>().Utf8Value();
@@ -728,6 +1004,21 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
 
     exports.Set(Napi::String::New(env, "getAntEpochContext"),
                 Napi::Function::New(env, getAntEpochContext));
+
+    exports.Set(Napi::String::New(env, "takeAntAnn"),
+                Napi::Function::New(env, takeAntAnn));
+
+    exports.Set(Napi::String::New(env, "registerAntParentAnn"),
+                Napi::Function::New(env, registerAntParentAnn));
+
+    exports.Set(Napi::String::New(env, "clearAntParentAnn"),
+                Napi::Function::New(env, clearAntParentAnn));
+
+    exports.Set(Napi::String::New(env, "getAntIdentityTree"),
+                Napi::Function::New(env, getAntIdentityTree));
+
+    exports.Set(Napi::String::New(env, "getAntParentAnn"),
+                Napi::Function::New(env, getAntParentAnn));
 
     exports.Set(Napi::String::New(env, "resolveAntAnchor"),
                 Napi::Function::New(env, resolveAntAnchor));
