@@ -4,8 +4,8 @@ namespace QatumInterface {
             id: number;
             wallet: string;
             worker: string;
-            // Ant colony is a clean break: a client that does not announce v2 cannot build a valid
-            // solution, so it is refused rather than fed work it will waste.
+            // 3 = can inherit a parent network and mine deeper; 2 = root jobs only. Anything else
+            // is refused: the network drops the solutions a v1 client can build.
             protocolVersion?: number;
         }
 
@@ -62,8 +62,9 @@ namespace QatumInterface {
             difficulty: number;
         }
 
-        // One unit of ant work. parentTick/parentSolutionIndexInTick is (0, 0xFFFFFFFF) while the
-        // pool mines depth-1 children; phase 2 points it at a real tree node and adds parentAnnHex.
+        // One unit of ant work. parentTick/parentSolutionIndexInTick is (0, 0xFFFFFFFF) for the
+        // identity's virtual root, which the worker derives itself; anything else names a tree node
+        // and carries that node's network in parentAnnHex.
         export interface NewJobPacket {
             id: number;
             jobId: string;
