@@ -26,7 +26,8 @@ namespace score_engine
         BPP9000_NUMBER_OF_NEIGHBORS,
         BPP9000_POPULATION_THRESHOLD,
         BPP9000_NUMBER_OF_MUTATIONS,
-        BPP9000_SOLUTION_THRESHOLD_DEFAULT>;
+        BPP9000_SOLUTION_THRESHOLD_DEFAULT,
+        BPP9000_SHIFT_CAP>;
 
     using NeuraxonParamsT = NeuraxonParams<
         NEURAXON_NUMBER_OF_INPUT_NEURONS,
@@ -89,6 +90,13 @@ struct ScoreFunction
             ACQUIRE(random2PoolLock);
             copyMem(poolVec, externalPoolVec, score_engine::POOL_VEC_PADDING_SIZE);
             RELEASE(random2PoolLock);
+
+            // The control/output neurons are global for the epoch, derived from the digest+pool alone;
+            // set them in every compute buffer now that both are established for this seed.
+            for (unsigned long long i = 0; i < solutionBufferCount; i++)
+            {
+                _computeBuffer[i].deriveControlOutput(randomSeed.m256i_u8, poolVec);
+            }
         }
     }
 

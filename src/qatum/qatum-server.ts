@@ -286,7 +286,14 @@ namespace QatumServer {
                 while (dindex > -1) {
                     try {
                         let string = buffer.substring(0, dindex);
-                        handler(string);
+                        // handler is async: a throw before its first await (e.g. JSON.parse on a
+                        // malformed/empty line) becomes a REJECTED PROMISE, not a synchronous throw --
+                        // this try/catch alone does not see it. Without this .catch, one bad line from
+                        // any client turns into an unhandled rejection that kills the whole process
+                        // (confirmed: reproduced the exact crash with a real test client).
+                        handler(string).catch((e: any) => {
+                            LOG("error", "QatumServer.createServer: " + e.message);
+                        });
                     } catch (e: any) {
                         LOG("error", "QatumServer.createServer: " + e.message);
                     }

@@ -35,6 +35,13 @@ std::atomic_bool threadStillRunning = false;
 vector<unsigned char> bpp9000Task;
 const unsigned char *bpp9000Topology = nullptr;
 const unsigned char *bpp9000Data = nullptr;
+// Hashes of whatever task is actually loaded right now, reported live by getBpp9000TaskHashes() --
+// NOT compile-time constants, because dataHash changes hourly with the BTC price feed (see
+// critical-qatum-addon-old-algorithm-version.md). topologyHash is still checked against the compile-time
+// BPP9000_TOPOLOGY_HASH below since that value is stable across epochs; dataHash freshness is the TS
+// layer's job (it compares this against whatever the live node currently reports).
+unsigned char loadedTopologyHash[32] = {0};
+unsigned char loadedDataHash[32] = {0};
 
 bool loadBpp9000Task(const string &path, string &error)
 {
@@ -44,24 +51,20 @@ bool loadBpp9000Task(const string &path, string &error)
 
     const unsigned int N = (unsigned int)BPP9000_NUMBER_OF_INPUT_NEURONS;
     const unsigned int M = (unsigned int)BPP9000_NUMBER_OF_OUTPUT_NEURONS;
-    const unsigned int P = (unsigned int)BPP9000_POPULATION_THRESHOLD;
-    const unsigned int K = (unsigned int)BPP9000_NUMBER_OF_NEIGHBORS;
     const unsigned long long T = BPP9000_SEQUENCE_LENGTH;
-    const unsigned long long topoBytes = score_task_file::topologyBytes(N, M, P, K);
-    const unsigned long long dataBytes = score_task_file::dataBytes(N, M, T);
     const unsigned long long headerBytes = sizeof(score_task_file::TaskFileHeader);
-    const unsigned long long totalBytes = headerBytes + topoBytes + dataBytes;
 
     ifstream task(path, ios::binary | ios::ate);
-    if (!task || (unsigned long long)task.tellg() != totalBytes)
+    const unsigned long long fileSize = (unsigned long long)task.tellg();
+    if (!task || fileSize < headerBytes)
     {
         error = "bpp9000 task is missing or has the wrong size: " + path;
         return false;
     }
 
-    bpp9000Task.resize(totalBytes);
+    bpp9000Task.resize(fileSize);
     task.seekg(0);
-    if (!task.read((char *)bpp9000Task.data(), totalBytes))
+    if (!task.read((char *)bpp9000Task.data(), fileSize))
     {
         error = "failed to read bpp9000 task: " + path;
         bpp9000Task.clear();
@@ -70,9 +73,19 @@ bool loadBpp9000Task(const string &path, string &error)
 
     const score_task_file::TaskFileHeader *header =
         (const score_task_file::TaskFileHeader *)bpp9000Task.data();
+    // The file's own population/numNeighbors fields are ONLY the topology block's byte-skip size now
+    // (BPP9000_TASK_HAS_TOPOLOGY=0: wiring is pubkey-derived, not read from the file) -- they do NOT
+    // have to equal the configured Cfg::populationThreshold (1024), so topoBytes must be computed from
+    // the file's OWN header fields, never from the compile-time P/K. Using Cfg's P here would mis-locate
+    // the data block and silently score against garbage.
+    const unsigned long long topoBytes = score_task_file::topologyBytes(
+        header->numInputTrits, header->numOutputTrits, header->population, header->numNeighbors);
+    const unsigned long long dataBytes = score_task_file::dataBytes(N, M, T);
+    const unsigned long long totalBytes = headerBytes + topoBytes + dataBytes;
+
     if (header->magic != score_task_file::MAGIC || header->version != score_task_file::VERSION ||
-        header->numInputTrits != N || header->numOutputTrits != M || header->population != P ||
-        header->numNeighbors != K || header->numPairs < T)
+        header->numInputTrits != N || header->numOutputTrits != M || header->numPairs < T ||
+        fileSize < totalBytes)
     {
         error = "bpp9000 task header does not match the configured parameters";
         bpp9000Task.clear();
@@ -81,16 +94,29 @@ bool loadBpp9000Task(const string &path, string &error)
 
     bpp9000Topology = bpp9000Task.data() + headerBytes;
     bpp9000Data = bpp9000Topology + topoBytes;
-    unsigned char topologyHash[32];
-    unsigned char dataHash[32];
-    KangarooTwelve(bpp9000Topology, (unsigned int)topoBytes, topologyHash, sizeof(topologyHash));
-    KangarooTwelve(bpp9000Data, (unsigned int)dataBytes, dataHash, sizeof(dataHash));
-    if (memcmp(header->topologyHash, BPP9000_TOPOLOGY_HASH, sizeof(topologyHash)) ||
-        memcmp(header->dataHash, BPP9000_DATA_HASH, sizeof(dataHash)) ||
-        memcmp(topologyHash, BPP9000_TOPOLOGY_HASH, sizeof(topologyHash)) ||
-        memcmp(dataHash, BPP9000_DATA_HASH, sizeof(dataHash)))
+    KangarooTwelve(bpp9000Topology, (unsigned int)topoBytes, loadedTopologyHash, sizeof(loadedTopologyHash));
+    // The live network's dataHash is NOT a hash of this packed file-format data block: it's K12 over
+    // the raw, UNPACKED first-frame output targets only (one byte per hour, 0/1, BPP9000_WINDOW_WIDTH
+    // of them) -- see critical-bpp9000-datahash-formula.md (qubic.cpp's gBpp9000TaskDataHash =
+    // K12(gBpp9000FirstFrameTargets, BPP9000_WINDOW_WIDTH)). Reproduce that exactly so this matches
+    // what RespondAntEpochContext reports, instead of hashing the whole packed block (wrong byte count
+    // AND wrong encoding).
     {
-        error = "bpp9000 task hash mismatch";
+        const unsigned long long inBytes = score_task_file::packedBytes(N);
+        const unsigned long long outBytes = score_task_file::packedBytes(M);
+        const unsigned long long rowBytes = inBytes + outBytes;
+        unsigned char firstFrameTargets[BPP9000_WINDOW_WIDTH];
+        for (unsigned long long t = 0; t < BPP9000_WINDOW_WIDTH; ++t)
+        {
+            unsigned char outTrit = 0;
+            score_task_file::unpackTrits(bpp9000Data + t * rowBytes + inBytes, M, &outTrit);
+            firstFrameTargets[t] = outTrit;
+        }
+        KangarooTwelve(firstFrameTargets, (unsigned int)BPP9000_WINDOW_WIDTH, loadedDataHash, sizeof(loadedDataHash));
+    }
+    if (memcmp(loadedTopologyHash, BPP9000_TOPOLOGY_HASH, sizeof(loadedTopologyHash)))
+    {
+        error = "bpp9000 task topology hash mismatch";
         bpp9000Task.clear();
         bpp9000Topology = nullptr;
         bpp9000Data = nullptr;
@@ -106,7 +132,8 @@ bool loadBpp9000Task(const string &path, string &error)
         BPP9000_NUMBER_OF_NEIGHBORS,
         BPP9000_POPULATION_THRESHOLD,
         BPP9000_NUMBER_OF_MUTATIONS,
-        BPP9000_SOLUTION_THRESHOLD_DEFAULT>> Bpp9000ScoreType;
+        BPP9000_SOLUTION_THRESHOLD_DEFAULT,
+        BPP9000_SHIFT_CAP>> Bpp9000ScoreType;
     Bpp9000ScoreType *validator = new Bpp9000ScoreType;
     bool validTopology = validator->loadTaskFromMemory(bpp9000Topology, bpp9000Data);
     delete validator;
@@ -817,14 +844,15 @@ Napi::Value checkScore(const Napi::CallbackInfo &info)
     return Napi::Boolean::New(info.Env(), ScoreFunctionType::isValidScore(score, algo) && ScoreFunctionType::isGoodScore(score, threshold, algo));
 }
 
-// The task hashes this build is pinned to. Exposed so the TS side compares the node's canonical
-// hashes against the same constants the scorer enforces, instead of keeping a second copy that drifts.
+// The hashes of whatever bpp9000 task is actually loaded right now (dataHash changes hourly with the
+// BTC price feed, so this reports the live value, not a compile-time constant). The TS side compares
+// these against the node's own reported hashes to decide freshness/canMineAnt.
 Napi::Object getBpp9000TaskHashes(const Napi::CallbackInfo &info)
 {
     char topologyHex[65], dataHex[65];
     topologyHex[64] = dataHex[64] = '\0';
-    byteToHex(BPP9000_TOPOLOGY_HASH, topologyHex, 32);
-    byteToHex(BPP9000_DATA_HASH, dataHex, 32);
+    byteToHex(loadedTopologyHash, topologyHex, 32);
+    byteToHex(loadedDataHash, dataHex, 32);
 
     Object obj = Object::New(info.Env());
     obj.Set("topologyHash", String::New(info.Env(), topologyHex));

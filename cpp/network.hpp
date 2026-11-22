@@ -112,6 +112,27 @@ struct RespondAntEpochContext
 #pragma pack(pop)
 static_assert(sizeof(RespondAntEpochContext) == 120, "RespondAntEpochContext unexpected size");
 
+#define REQUEST_BPP9000_TASK_DATA 80
+#define RESPOND_BPP9000_TASK_DATA 81
+static constexpr unsigned int BPP9000_TASK_DATA_MAX_TARGETS = 24 * 365 + 24 * 7;
+static constexpr unsigned int RESPOND_BPP9000_TASK_DATA_HEADER_SIZE = 20;
+
+#pragma pack(push, 1)
+struct RespondBpp9000TaskData
+{
+    unsigned int tick;
+    unsigned int anchorTick;
+    unsigned short epoch;
+    unsigned char valid;    // 1: the node holds the series and has processed every tick before anchorTick
+    unsigned char reserved;
+    unsigned int baseHour;
+    unsigned int shiftLimit; // last frame a solution with this anchor tick may reach
+    unsigned char targets[BPP9000_TASK_DATA_MAX_TARGETS]; // 0/1 per hour; only [0, BPP9000_WINDOW_WIDTH+shiftLimit) is real
+};
+#pragma pack(pop)
+static_assert(sizeof(RespondBpp9000TaskData) == RESPOND_BPP9000_TASK_DATA_HEADER_SIZE + BPP9000_TASK_DATA_MAX_TARGETS,
+    "RespondBpp9000TaskData unexpected size");
+
 struct RequestedTickData
 {
     unsigned int tick;
@@ -816,6 +837,65 @@ struct Socket
             {
                 memcpy(&out, data + ptr + sizeof(RequestResponseHeader), sizeof(RespondAntEpochContext));
                 return true;
+            }
+            ptr += header->size();
+        }
+        return false;
+    }
+
+    // REQUEST_BPP9000_TASK_DATA (80) -> RESPOND_BPP9000_TASK_DATA (81). Public, unsigned. Returns the
+    // real, raw per-hour targets (0/1 bytes) a solution anchored at anchorTick is graded on -- the
+    // ONLY legitimate way to get live task data; the dataHash a node reports
+    // (RespondAntEpochContext::dataHash) is K12 over just targets[0..BPP9000_WINDOW_WIDTH), the fixed
+    // first frame, NOT a packed-trits file-format data block (see critical-bpp9000-datahash-formula.md).
+    // targetCount is set to how many of `out.targets` are real (BPP9000_WINDOW_WIDTH + out.shiftLimit).
+    // Returns false and leaves `out` zeroed when the node does not answer.
+    bool getBpp9000TaskData(unsigned int anchorTick, RespondBpp9000TaskData &out, unsigned int &targetCount)
+    {
+        memset(&out, 0, sizeof(out));
+        targetCount = 0;
+
+        struct
+        {
+            RequestResponseHeader header;
+            unsigned int anchorTick;
+        } packet;
+        packet.header.checkAndSetSize(sizeof(packet));
+        packet.header.randomizeDejavu();
+        packet.header.setType(REQUEST_BPP9000_TASK_DATA);
+        packet.anchorTick = anchorTick;
+
+        if (!sendData((uint8_t *)&packet, packet.header.size()))
+        {
+            return false;
+        }
+
+        std::vector<uint8_t> buffer;
+        if (!receiveDataAll(buffer))
+        {
+            return false;
+        }
+
+        uint8_t *data = buffer.data();
+        int recvByte = (int)buffer.size();
+        int ptr = 0;
+        while (ptr + (int)sizeof(RequestResponseHeader) <= recvByte)
+        {
+            auto header = (RequestResponseHeader *)(data + ptr);
+            if (header->size() < sizeof(RequestResponseHeader) || ptr + (int)header->size() > recvByte)
+            {
+                break;
+            }
+            if (header->type() == RESPOND_BPP9000_TASK_DATA)
+            {
+                const int payloadSize = (int)header->size() - (int)sizeof(RequestResponseHeader);
+                if (payloadSize >= (int)RESPOND_BPP9000_TASK_DATA_HEADER_SIZE &&
+                    payloadSize <= (int)sizeof(RespondBpp9000TaskData))
+                {
+                    memcpy(&out, data + ptr + sizeof(RequestResponseHeader), payloadSize);
+                    targetCount = (unsigned int)(payloadSize - RESPOND_BPP9000_TASK_DATA_HEADER_SIZE);
+                    return true;
+                }
             }
             ptr += header->size();
         }

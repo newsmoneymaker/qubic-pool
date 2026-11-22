@@ -273,6 +273,22 @@ namespace Explorer {
         return Number.isFinite(balance) ? balance : 0;
     }
 
+    // Lifetime cumulative incoming total -- unlike the plain balance above, this is NOT affected by
+    // our own outgoing payout transactions, which makes it the right number to diff across an epoch
+    // boundary to find "how much did the network actually credit us this epoch" (see
+    // ComputorIdManager's epoch-settlement, computor-id-manger.ts). A plain balance delta would
+    // under-count whatever we paid out to miners in between the two readings.
+    export async function getIncomingAmountOfAId(
+        computorId: string
+    ): Promise<number> {
+        const response = await qfetch(
+            `https://rpc.qubic.org/v1/balances/${computorId}`
+        );
+        const json = await response.json();
+        const incoming = Number(json?.balance?.incomingAmount);
+        return Number.isFinite(incoming) ? incoming : 0;
+    }
+
     export async function getTransactionsOfAId(
         computorId: string,
         startTick: number,

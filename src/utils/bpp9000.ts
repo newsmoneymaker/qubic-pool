@@ -14,12 +14,28 @@ export const ANT_ROOT_INDEX_IN_TICK = 0xffffffff;
 // read it without the two importing each other.
 export const ANT_ROOT_PARENT_SCORE = 0xffffffff;
 
-// Ant-colony canonical nonce: algo = 01, L = nonce[1] in [1, 10], K = nonce[2] in [0, 100].
-// The standalone rule pinned K to 0; the ant walk restores it as the explore-step count, so a nonce
-// the old regex rejected is now valid. The node returns no score at all for a non-canonical nonce
-// and the computor forfeits its deposit, so this gate runs before anything reaches the verify queue.
+// Ant-colony canonical nonce, matching the current production scorer's isCanonicalNonceCommon +
+// isCanonicalAntNonce (qubic/core's score_bpp9000.h) exactly: algo = 01, L = nonce[1] & 0x0F in
+// [1, 10], mode = (nonce[1] >> 4) & 0x03 must be WIRING (2), the top two bits of nonce[1] clear, and
+// K = nonce[2] <= numberOfMutations (1000) -- always true for a single byte (max 255), so no check is
+// needed there. This replaced an OLDER encoding (L = nonce[1] directly, no mode, K pinned/ranged
+// differently) that belonged to a previous algorithm generation -- see
+// critical-qatum-addon-old-algorithm-version.md. The node returns no score at all for a non-canonical
+// nonce and the computor forfeits its deposit, so this gate runs before anything reaches the verify
+// queue.
 export function isCanonicalAntNonce(nonce: string) {
-    return /^01(?:0[1-9]|0a)(?:[0-5][0-9a-f]|6[0-4])[0-9a-f]{58}$/i.test(nonce);
+    if (!/^[0-9a-f]{64}$/i.test(nonce)) {
+        return false;
+    }
+    const algo = parseInt(nonce.slice(0, 2), 16);
+    const b1 = parseInt(nonce.slice(2, 4), 16);
+    if (algo !== BPP9000_ALGO) {
+        return false;
+    }
+    const L = b1 & 0x0f;
+    const mode = (b1 >> 4) & 0x03;
+    const BPP9000_MODE_WIRING = 2;
+    return L >= 1 && L <= 10 && mode === BPP9000_MODE_WIRING && (b1 & 0xc0) === 0;
 }
 
 // The node's on-chain replay key is (pubkey, parentRef, nonce) - the anchor is deliberately NOT part

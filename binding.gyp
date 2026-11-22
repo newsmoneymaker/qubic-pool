@@ -11,7 +11,7 @@
       ],
       'defines': [ 'NAPI_DISABLE_CPP_EXCEPTIONS' ],
       "cflags": [
-          "-mrdrnd -mbmi -mavx2 -fpermissive -w",
+          "-mrdrnd -mbmi -mbmi2 -madx -mavx2 -fpermissive -w -include x86intrin.h",
       ]
     }
   ]

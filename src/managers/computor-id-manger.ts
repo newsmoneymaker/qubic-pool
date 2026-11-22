@@ -28,6 +28,7 @@ import {
     antSolutionKey,
 } from "../utils/bpp9000";
 import AntJobManager from "./ant-job-manager";
+import NodeManager from "./node-manager";
 import { wait } from "../utils/wait";
 
 export namespace ComputorIdManager {
@@ -706,6 +707,113 @@ export namespace ComputorIdManager {
         getComputorId(computorId).solutionsFetched.push(solution);
     }
 
+    // 2% pool fee (matches every other pool-pay.com coin's real live config: 1% shown publicly +
+    // 1% folded-in clone-protection donation that would otherwise be a separate on-chain tx -- see
+    // new-coin-launch-checklist.md section 3). Qubic has no blockUnlocker/poolFee config field to
+    // read this from (this whole backend is bespoke, not the usual template), so it lives here as
+    // the one place the real payout number for an epoch gets computed.
+    const POOL_FEE_RATE = 0.02;
+    const EPOCH_SNAPSHOT_PATH = `${DATA_PATH}/epoch-incoming-snapshot.json`;
+
+    function readIncomingSnapshot(): number | null {
+        try {
+            const raw = JSON.parse(
+                fs.readFileSync(EPOCH_SNAPSHOT_PATH, "utf-8")
+            );
+            return Number.isFinite(raw?.incomingAmount)
+                ? raw.incomingAmount
+                : null;
+        } catch {
+            return null;
+        }
+    }
+
+    function writeIncomingSnapshot(incomingAmount: number) {
+        fs.writeFileSync(
+            EPOCH_SNAPSHOT_PATH,
+            JSON.stringify({ incomingAmount, savedAt: Date.now() })
+        );
+    }
+
+    // Called right as an epoch ends (see the "new epoch" block in fetchScoreV2 below). Figures out
+    // how much the real network credited our identity during the epoch that just ended -- diffed
+    // against lifetime incomingAmount, NOT plain balance, so our own outgoing payouts in between
+    // don't make this look smaller than it really was -- takes the pool fee off the top, divides by
+    // the epoch's real total accepted solutions, and posts the result the same way an admin would
+    // via POST /solutionData, so PaymentManager.calculateAndInsertRewardPayments (called right after
+    // this, same block) and the real payout queue downstream of it have a real number to work with
+    // without a human needing to compute and enter it by hand every single epoch.
+    export async function settleEpochPayout(endedEpoch: number) {
+        try {
+            const myId = NodeManager.getMyIdentity();
+            if (!myId) return;
+
+            const currentIncoming = await Explorer.getIncomingAmountOfAId(
+                myId
+            );
+            const previousIncoming = readIncomingSnapshot();
+
+            if (previousIncoming === null) {
+                // First time this has ever run: nothing to compare against yet (and the snapshot
+                // would otherwise include the original funding deposit as if it were epoch reward).
+                writeIncomingSnapshot(currentIncoming);
+                LOG(
+                    "wallet",
+                    `epoch ${endedEpoch}: no prior incoming snapshot, seeding one at ${currentIncoming} QU (nothing paid this epoch)`
+                );
+                return;
+            }
+
+            const earnedThisEpoch = currentIncoming - previousIncoming;
+            writeIncomingSnapshot(currentIncoming);
+
+            if (earnedThisEpoch <= 0) {
+                LOG(
+                    "wallet",
+                    `epoch ${endedEpoch}: no new incoming QU since last epoch (${currentIncoming} QU total) -- nothing to pay out`
+                );
+                return;
+            }
+
+            const solutions = (await QatumDb.getSolutionsInEpoch(
+                endedEpoch
+            )) as { isWritten?: boolean }[] | undefined;
+            const totalWritten =
+                solutions?.filter((s) => s.isWritten).length || 0;
+
+            if (totalWritten === 0) {
+                LOG(
+                    "warning",
+                    `epoch ${endedEpoch}: earned ${earnedThisEpoch} QU but tracked 0 written solutions -- cannot split it per-wallet, leaving it for manual review`
+                );
+                return;
+            }
+
+            const netAfterFee = Math.floor(
+                earnedThisEpoch * (1 - POOL_FEE_RATE)
+            );
+            const solutionValue = Math.floor(netAfterFee / totalWritten);
+
+            QatumDb.setEpochSolutionValue({
+                epoch: endedEpoch,
+                solutionValue,
+                shareValue: solutionValue,
+            });
+
+            LOG(
+                "wallet",
+                `epoch ${endedEpoch} settled: earned ${earnedThisEpoch} QU, ` +
+                    `${(POOL_FEE_RATE * 100).toFixed(0)}% fee -> ${netAfterFee} QU net, ` +
+                    `${totalWritten} solutions -> solutionValue ${solutionValue} QU each`
+            );
+        } catch (error: any) {
+            LOG(
+                "error",
+                `ComputorIdManager.settleEpochPayout: ${error.message}`
+            );
+        }
+    }
+
     export async function fetchScoreV2(
         fromLastTick: boolean = false,
         isSyncScore: boolean = false,
@@ -746,6 +854,11 @@ export namespace ComputorIdManager {
         ) {
             //new epoch
             LOG("sys", `new epoch ${Explorer.ticksData.tickInfo.epoch}`);
+            // Order vs. the next call doesn't matter (that one only counts solutions per wallet;
+            // the dollar/QU amount is computed lazily later, in getPaymentsAlongWithSolutionsValue,
+            // from whatever this writes to the epoch collection) -- grouped here just because both
+            // only make sense to run once, right as the epoch that just ended is still fresh.
+            await settleEpochPayout(Explorer.currentEpoch);
             PaymentManager.calculateAndInsertRewardPayments(
                 Explorer.currentEpoch
             );

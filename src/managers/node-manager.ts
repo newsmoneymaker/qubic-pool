@@ -124,9 +124,12 @@ const ANCHOR_SUBMIT_MARGIN_TICKS = 1000;
 // round-trip cost.
 const ANCHOR_SEARCH_DEPTH = 50;
 // Read from the addon rather than duplicated here: the scorer already enforces these, and a second
-// copy in TS would silently drift on the next task rotation.
-const { topologyHash: ANT_TASK_TOPOLOGY_HASH, dataHash: ANT_TASK_DATA_HASH } =
-    addon.getBpp9000TaskHashes();
+// copy in TS would silently drift on the next task rotation. Called fresh on every use, NOT cached at
+// module scope: this module is imported (and its top-level code run) before initVerifyThread() loads
+// the task file, so a one-time capture here would freeze on the all-zero pre-load hashes forever.
+function getOurTaskHashes() {
+    return addon.getBpp9000TaskHashes();
+}
 
 namespace NodeManager {
     export let internalAddon = addon;
@@ -143,6 +146,9 @@ namespace NodeManager {
     let myPrivateKey: Uint8Array = new Uint8Array(32).fill(0);
     let myPublicKey: Uint8Array = new Uint8Array(32).fill(0);
     let myIndentity: string;
+    export function getMyIdentity() {
+        return myIndentity;
+    }
 
     let RELIABLE_NODES_API = "";
 
@@ -915,10 +921,7 @@ namespace NodeManager {
     // The task hashes this build scores against; sent to workers so they can refuse a wrong task file
     // before wasting a single walk.
     export function getTaskHashes() {
-        return {
-            topologyHash: ANT_TASK_TOPOLOGY_HASH,
-            dataHash: ANT_TASK_DATA_HASH,
-        };
+        return getOurTaskHashes();
     }
 
     export function canMineAnt() {
@@ -947,10 +950,10 @@ namespace NodeManager {
 
         // The node scores against ITS pinned task. If ours differs, every claimed score is wrong and
         // every submission forfeits the deposit - so stop rather than mine garbage.
+        const ourHashes = getOurTaskHashes();
         const mismatch =
-            context.topologyHash.toLowerCase() !==
-                ANT_TASK_TOPOLOGY_HASH.toLowerCase() ||
-            context.dataHash.toLowerCase() !== ANT_TASK_DATA_HASH.toLowerCase();
+            context.topologyHash.toLowerCase() !== ourHashes.topologyHash.toLowerCase() ||
+            context.dataHash.toLowerCase() !== ourHashes.dataHash.toLowerCase();
         if (mismatch !== antTaskMismatch) {
             antTaskMismatch = mismatch;
             if (mismatch) {

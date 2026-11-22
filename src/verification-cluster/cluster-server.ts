@@ -89,7 +89,16 @@ namespace VerificationClusterServer {
                 while (dindex > -1) {
                     try {
                         let string = buffer.substring(0, dindex);
-                        handler(string);
+                        // handler is async: a throw before its first await (e.g. JSON.parse on a
+                        // malformed line) becomes a rejected promise, not a synchronous throw -- this
+                        // try/catch alone would not see it (see qatum-server.ts for the confirmed crash).
+                        handler(string).catch((e: any) => {
+                            LOG(
+                                "error",
+                                "VerificationClusterServer.createServer: " +
+                                    e.message
+                            );
+                        });
                     } catch (e: any) {
                         LOG(
                             "error",
@@ -216,7 +225,16 @@ namespace VerificationClusterServer {
             while (dindex > -1) {
                 try {
                     let string = buffer.substring(0, dindex);
-                    handler(string);
+                    // handler is async: a throw before its first await (e.g. JSON.parse on a
+                    // malformed line) becomes a rejected promise, not a synchronous throw -- this
+                    // try/catch alone would not see it (see qatum-server.ts for the confirmed crash).
+                    handler(string).catch((e: any) => {
+                        LOG(
+                            "error",
+                            "VerificationClusterServer.connectToServer: " +
+                                e.message
+                        );
+                    });
                 } catch (e: any) {
                     LOG(
                         "error",
