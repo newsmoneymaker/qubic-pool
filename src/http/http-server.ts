@@ -407,6 +407,24 @@ namespace HttpServer {
             }
         });
 
+        // The most recently SETTLED epoch's real per-solution QU value (null until a real epoch has
+        // actually paid out at least once -- same honest "stays null until real data exists" pattern
+        // Riecoin's pool_hours_to_block already uses in profitability.py, not a guessed placeholder).
+        // Used by profitability.py to build a genuine $/day estimate for Qubic WITHOUT pretending it
+        // has a hashrate/block-reward model like every other coin there.
+        app.get("/api/lastEpochValue", async (req, res) => {
+            try {
+                const epoch = Explorer.ticksData.tickInfo.epoch;
+                let data = await QatumDb.getEpochSolutionValue(epoch - 1);
+                res.send({
+                    epoch: epoch - 1,
+                    solutionValue: data ? (data as any).solutionValue : null,
+                });
+            } catch (e: any) {
+                res.status(500).send({ error: e.message });
+            }
+        });
+
         app.get("/globalStats", (req, res) => {
             res.send({
                 ...WorkerManager.getGlobalStats(),
