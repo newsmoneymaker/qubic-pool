@@ -859,9 +859,16 @@ export namespace ComputorIdManager {
             // from whatever this writes to the epoch collection) -- grouped here just because both
             // only make sense to run once, right as the epoch that just ended is still fresh.
             await settleEpochPayout(Explorer.currentEpoch);
-            PaymentManager.calculateAndInsertRewardPayments(
+            await PaymentManager.calculateAndInsertRewardPayments(
                 Explorer.currentEpoch
             );
+            // Auto-queue the just-ended epoch for real payout -- without this, PaymentManager's
+            // watchAndPay() loop never pays anything: epochsNeedTopPay only ever grows via a manual
+            // POST /payments/system/epoch admin call. A real pool must pay out automatically, same
+            // as every other dvandal-template pool here does once a round/block matures -- no human
+            // has to press a button every epoch. isEnablePayment (the operator's own on/off switch,
+            // still toggleable via the same admin endpoint) is the real safety gate, not this queue.
+            PaymentManager.pushEpochToPay(Explorer.currentEpoch);
             WorkerManager.saveToDisk(Explorer.currentEpoch, false);
             WorkerManager.clearSolutionsForAllWallets();
             ComputorIdManager.saveToDisk(Explorer.currentEpoch, false);
