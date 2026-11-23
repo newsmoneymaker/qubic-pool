@@ -420,6 +420,54 @@ namespace HttpServer {
             });
         });
 
+        // Dvandal cryptonote-nodejs-pool-shaped stats, same top-level config/network/pool structure
+        // every other pool-pay.com coin already serves at this exact path -- third-party aggregators
+        // like miningpoolstats.stream auto-discover a new coin from the hub link and poll THIS path by
+        // convention. Fields that are genuinely block-based concepts (lastblock, charts, a blocks
+        // list) don't exist for Qubic's epoch/ant-colony model and are deliberately left out rather
+        // than filled with fabricated numbers.
+        app.get("/api/stats", (req, res) => {
+            try {
+                const g = WorkerManager.getGlobalStats();
+                res.send({
+                    config: {
+                        poolHost: "qubic.pool-pay.com",
+                        ports: [
+                            {
+                                port: 3001,
+                                desc: "Qubic Qatum protocol (plain TCP, newline-delimited JSON -- not stratum)",
+                            },
+                        ],
+                        fee: 1,
+                        coin: "QUBIC",
+                        coinUnits: 1,
+                        coinDecimalPlaces: 0,
+                        symbol: "QUBIC",
+                        algorithms: ["bpp9000"],
+                    },
+                    network: {
+                        height: Explorer.ticksData.tickInfo.tick,
+                        epoch: Explorer.ticksData.tickInfo.epoch,
+                        algorithm: "bpp9000",
+                    },
+                    pool: {
+                        hashrate: 0,
+                        miners: g.wallets,
+                        workers: g.workers,
+                        solutionsPerHour: ApiData.solutionsPerHour,
+                        solutionsPerHourEpoch: ApiData.solutionsPerHourEpoch,
+                        avgScore: ApiData.avgScore,
+                        solutionsVerified: g.solutionsVerified,
+                        solutionsWritten: g.solutionsWritten,
+                    },
+                });
+            } catch (e: any) {
+                res.status(500).send({
+                    error: e.message,
+                });
+            }
+        });
+
         app.get("/restartThread", verifyTokenMiddleware, (req, res) => {
             try {
                 NodeManager.restartVerifyThread();
