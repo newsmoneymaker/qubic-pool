@@ -81,6 +81,15 @@ process.on("SIGINT", async () => {
     await Platform.exit(0);
 });
 
+// `systemctl restart`/`stop` send SIGTERM, not SIGINT -- without this handler Node's default
+// SIGTERM behavior is an immediate kill, so Platform.exit()'s saveData() never runs, and the next
+// boot reloads whatever stale on-disk snapshot is left (seen 2026-11-26: a dead worker frozen
+// isActive=true/hashrate=0 forever, surviving every later restart since no live socket exists to
+// ever fire its "close" event and clear it).
+process.on("SIGTERM", async () => {
+    await Platform.exit(0);
+});
+
 process.on("uncaughtException", async (err) => {
     LOG("error", err.message);
     await Platform.exit(1);
