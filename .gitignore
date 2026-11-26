@@ -6,3 +6,5 @@ data/*
 !data/bpp9000.task
 src/test/rpc.ts
 .vscode/
+bin/
+scripts/*.log
