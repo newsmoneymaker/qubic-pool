@@ -1,4 +1,6 @@
 import net from "net";
+import tls from "tls";
+import fs from "fs";
 import LOG from "../utils/logger";
 import { QatumSocket } from "../types/type";
 import { randomUUID } from "crypto";
@@ -22,8 +24,12 @@ const rateLimiter = new RateLimiterMemory(rateLimitOptions);
 const HEX_32_BYTES = /^[0-9a-f]{64}$/i;
 
 namespace QatumServer {
-    export async function createServer(port: number): Promise<void> {
-        const server = net.createServer((socket) => {
+    // tlsPort is optional: some networks' DPI kills a long-lived plain TCP connection that doesn't
+    // look like TLS (confirmed on a real user's home network -- see
+    // user-home-network-dpi-issue memory). Both servers share the exact same connection handler --
+    // a tls.TLSSocket is a net.Socket subclass, every call the handler makes already works on either.
+    export async function createServer(port: number, tlsPort?: number): Promise<void> {
+        const handleConnection = (socket: net.Socket) => {
             let qatumSocket = socket as QatumSocket;
             qatumSocket.randomUUID = randomUUID();
             socket.setKeepAlive(true);
@@ -321,10 +327,25 @@ namespace QatumServer {
                 SocketManager.removeSocket(qatumSocket);
                 ComputorIdManager.removeWorker("", qatumSocket.randomUUID);
             });
-        });
+        };
+
+        const server = net.createServer(handleConnection);
         server.listen(port, () => {
             LOG("stum", `qatum server is listening on port ${port}`);
         });
+
+        if (tlsPort) {
+            const tlsServer = tls.createServer(
+                {
+                    cert: fs.readFileSync("/root/claude/pool/ssl/fullchain.pem"),
+                    key: fs.readFileSync("/root/claude/pool/ssl/privkey.pem"),
+                },
+                handleConnection as any
+            );
+            tlsServer.listen(tlsPort, () => {
+                LOG("stum", `qatum TLS server is listening on port ${tlsPort}`);
+            });
+        }
     }
 }
 

@@ -48,7 +48,10 @@ async function main() {
             process.env.NODE_IPS as string,
             process.env.SECRET_SEED as string
         );
-        await QatumServer.createServer(Number(process.env.QATUM_PORT));
+        await QatumServer.createServer(
+            Number(process.env.QATUM_PORT),
+            process.env.QATUM_TLS_PORT ? Number(process.env.QATUM_TLS_PORT) : undefined
+        );
         await HttpServer.createServer(Number(process.env.HTTP_PORT));
         await VerificationClusterServer.createServer(
             Number(process.env.CLUSTER_PORT)
