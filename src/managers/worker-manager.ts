@@ -12,7 +12,11 @@ namespace WorkerManager {
     let workersMap: Map<string, Map<string, QWorker>> = new Map();
     let globalStats: {
         hashrate: number;
-        hashrateList: number[];
+        // [unixSeconds, value] pairs, same shape every dvandal-template pool-pay.com site already
+        // reads for its home-page sparklines (see home_GetGraphData in js/common.js) -- sampled every
+        // UPDATE_GLOBALSTATS_INTERVAL, capped at one day's worth of samples.
+        hashrateList: [number, number][];
+        workersList: [number, number][];
         solutionsShare: number;
         solutionsVerified: number;
         solutionsWritten: number;
@@ -22,6 +26,7 @@ namespace WorkerManager {
     } = {
         hashrate: 0,
         hashrateList: [],
+        workersList: [],
         solutionsShare: 0,
         solutionsVerified: 0,
         solutionsWritten: 0,
@@ -96,6 +101,28 @@ namespace WorkerManager {
                 workersMap.set(key, new Map(Object.entries(value)));
             });
             globalStats = moduleData.globalStats;
+            if (!Array.isArray(globalStats.hashrateList)) globalStats.hashrateList = [];
+            if (!Array.isArray(globalStats.workersList)) globalStats.workersList = [];
+            // One-time migration: hashrateList/workersList used to be stored as plain numbers
+            // (added 2026-11-26 as [unixSeconds, value] pairs for the new pool-wide charts). Backfill
+            // real timestamps for old flat entries instead of discarding a day of real history --
+            // samples are evenly spaced UPDATE_GLOBALSTATS_INTERVAL apart, counting back from
+            // lastUpdated, so the reconstructed timestamps are accurate, not guessed.
+            for (const list of [globalStats.hashrateList, globalStats.workersList]) {
+                if (!Array.isArray(list)) continue;
+                const n = list.length;
+                for (let i = 0; i < n; i++) {
+                    if (!Array.isArray(list[i])) {
+                        const secondsAgo = Math.round(
+                            ((n - 1 - i) * UPDATE_GLOBALSTATS_INTERVAL) / 1000
+                        );
+                        list[i] = [
+                            Math.floor(globalStats.lastUpdated / 1000) - secondsAgo,
+                            list[i] as unknown as number,
+                        ];
+                    }
+                }
+            }
         } catch (error: any) {
             if (error.message.includes("no such file or directory")) {
                 LOG(
@@ -145,13 +172,16 @@ namespace WorkerManager {
                 });
 
                 globalStats.hashrate = hashrate;
-                if (
-                    globalStats.hashrateList.length >
-                    ONE_DAY / UPDATE_GLOBALSTATS_INTERVAL
-                ) {
+                const nowSeconds = Math.floor(Date.now() / 1000);
+                const maxSamples = ONE_DAY / UPDATE_GLOBALSTATS_INTERVAL;
+                if (globalStats.hashrateList.length > maxSamples) {
                     globalStats.hashrateList.shift();
                 }
-                globalStats.hashrateList.push(hashrate);
+                globalStats.hashrateList.push([nowSeconds, hashrate]);
+                if (globalStats.workersList.length > maxSamples) {
+                    globalStats.workersList.shift();
+                }
+                globalStats.workersList.push([nowSeconds, workers]);
                 globalStats.workers = workers;
                 globalStats.wallets = wallets;
                 globalStats.lastUpdated = Date.now();

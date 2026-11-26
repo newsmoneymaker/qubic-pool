@@ -441,9 +441,12 @@ namespace HttpServer {
         // Dvandal cryptonote-nodejs-pool-shaped stats, same top-level config/network/pool structure
         // every other pool-pay.com coin already serves at this exact path -- third-party aggregators
         // like miningpoolstats.stream auto-discover a new coin from the hub link and poll THIS path by
-        // convention. Fields that are genuinely block-based concepts (lastblock, charts, a blocks
-        // list) don't exist for Qubic's epoch/ant-colony model and are deliberately left out rather
-        // than filled with fabricated numbers.
+        // convention. Fields that are genuinely block-based concepts (lastblock, a blocks list) don't
+        // exist for Qubic's epoch/ant-colony model and are deliberately left out rather than filled
+        // with fabricated numbers. `charts` below WAS also left out for the same reason until
+        // 2026-11-26 -- WorkerManager now genuinely tracks real history (hashrate = reported
+        // attempts/hour, see REPORT_HASHRATE; workers = active worker count), sampled every 3 minutes,
+        // so it's populated with real data, not a guess.
         app.get("/api/stats", (req, res) => {
             try {
                 const g = WorkerManager.getGlobalStats();
@@ -467,16 +470,25 @@ namespace HttpServer {
                         height: Explorer.ticksData.tickInfo.tick,
                         epoch: Explorer.ticksData.tickInfo.epoch,
                         algorithm: "bpp9000",
-                    },
-                    pool: {
-                        hashrate: 0,
-                        miners: g.wallets,
-                        workers: g.workers,
+                        // From qubic.li's own public API (Score/Get), NOT this pool -- real network-wide
+                        // figures, kept here (not under "pool") so nothing implies they're our own.
+                        // Found mislabeled as pool.* in both this endpoint and the website 2026-11-24.
                         solutionsPerHour: ApiData.solutionsPerHour,
                         solutionsPerHourEpoch: ApiData.solutionsPerHourEpoch,
                         avgScore: ApiData.avgScore,
+                    },
+                    pool: {
+                        hashrate: g.hashrate,
+                        miners: g.wallets,
+                        workers: g.workers,
                         solutionsVerified: g.solutionsVerified,
                         solutionsWritten: g.solutionsWritten,
+                    },
+                    // "hashrate" here is really attempts/hour (see the REPORT_HASHRATE comment in
+                    // WorkerManager) -- a real H/s number doesn't exist for this algorithm.
+                    charts: {
+                        hashrate: g.hashrateList,
+                        workers: g.workersList,
                     },
                 });
             } catch (e: any) {
