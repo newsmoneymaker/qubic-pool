@@ -1,10 +1,11 @@
 import ApiData from "./global-data";
+import fetchWithTimeout from "../fetchWithTimeout";
 
 export default async function fetchToken(
     { userName, password } = { userName: "", password: "" },
     isSetGlobal = true
 ) {
-    let data = await fetch("https://api.qubic.li/Auth/Login", {
+    let data = await fetchWithTimeout("https://api.qubic.li/Auth/Login", {
         method: "POST",
         headers: {
             "Content-Type": "application/json",

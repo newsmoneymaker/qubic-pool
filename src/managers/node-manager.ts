@@ -19,6 +19,7 @@ import os from "os";
 import { DATA_PATH } from "../consts/path";
 import QatumDb from "../database/db";
 import Explorer from "../utils/explorer";
+import fetchWithTimeout from "../utils/fetchWithTimeout";
 import { QubicHelper } from "@qubic-lib/qubic-ts-library/dist/qubicHelper";
 import crypto from "@qubic-lib/qubic-ts-library";
 import { QubicDefinitions } from "@qubic-lib/qubic-ts-library/dist/QubicDefinitions";
@@ -697,7 +698,7 @@ namespace NodeManager {
     export async function getRandomIpFromList() {
         if (RELIABLE_NODES_API) {
             try {
-                let data = await fetch(RELIABLE_NODES_API);
+                let data = await fetchWithTimeout(RELIABLE_NODES_API);
                 let json: {
                     most_reliable_node: {
                         address: string;

@@ -1,5 +1,6 @@
 import fetchToken from "./fetch-token";
 import ApiData from "./global-data";
+import fetchWithTimeout from "../fetchWithTimeout";
 
 export default async function qliFetch(
     url: string,
@@ -20,7 +21,7 @@ export default async function qliFetch(
 
     let tries = 0;
     while (tries++ < 3) {
-        let res = await fetch(url, {
+        let res = await fetchWithTimeout(url, {
             method,
             body: JSON.stringify(body),
             headers: {
